@@ -71,7 +71,9 @@ require (
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58 // indirect
 	github.com/pion/datachannel v1.6.3 // indirect
-	github.com/pion/dtls/v3 v3.1.10 // indirect
+	// Pinned for GHSA-7c2r-jhm9-43vf (CVE-2026-135388): fixed in v3.1.13. go-libp2p, boxo, kad-dht and
+	// pubsub still require older versions; drop this pin once they require >= v3.1.13.
+	github.com/pion/dtls/v3 v3.1.16 // indirect
 	github.com/pion/ice/v4 v4.4.7 // indirect
 	github.com/pion/interceptor v0.1.49 // indirect
 	github.com/pion/logging v0.2.4 // indirect
