@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,7 +31,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/discovery/mdns"
 	drouting "github.com/libp2p/go-libp2p/p2p/discovery/routing"
-	"github.com/libp2p/go-libp2p/p2p/net/conngater"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	"github.com/multiformats/go-multiaddr"
@@ -56,6 +54,12 @@ const (
 	// never writes pins a handler goroutine and a stream for the life of the
 	// connection, and a requester wedges on a peer that never answers.
 	peerAddressStreamTimeout = 10 * time.Second
+
+	// defaultPeerDiscoveryTimeout bounds one DHT FindPeers call and the read of
+	// its result channel. The lookup context is cancelled with the reader so a
+	// provider found later cannot block a kad-dht query goroutine forever on the
+	// unbuffered provider channel.
+	defaultPeerDiscoveryTimeout = 10 * time.Second
 
 	// maxPeerIDRequestBytes bounds the encoded peer ID a requester may send.
 	// Encoded peer IDs are well under 128 bytes.
@@ -143,6 +147,9 @@ type client struct {
 	logger           logger
 	routingDiscovery *drouting.RoutingDiscovery
 	discoverNow      chan struct{}
+	// peerDiscoveryTimeout bounds one DHT peer lookup and the read of its result
+	// channel. Defaults to defaultPeerDiscoveryTimeout; tests shorten it.
+	peerDiscoveryTimeout time.Duration
 
 	// peerAddrStreamTimeout is the per-stream deadline for the peer-address
 	// exchange. Defaults to peerAddressStreamTimeout; tests shorten it.
@@ -167,6 +174,9 @@ type client struct {
 	// connNotifee watches connections for topic peers. It is registered once
 	// per client and removed on Close.
 	connNotifee *network.NotifyBundle
+	// admission is the host's connection gater; Block and Unblock calls
+	// change its rules.
+	admission *connAdmission
 	// shutdownOnce runs the pre-cancel part of Close exactly once, so a
 	// concurrent second Close waits for the final cache save instead of
 	// cancelling the context under it.
@@ -213,7 +223,7 @@ func NewClient(config Config) (Client, error) {
 	}
 
 	// Build host options
-	hostOpts, err := buildHostOptions(config, clientLogger, cancel)
+	hostOpts, admission, err := buildHostOptions(config, clientLogger, cancel)
 	if err != nil {
 		return nil, err
 	}
@@ -276,19 +286,20 @@ func NewClient(config Config) (Client, error) {
 	}
 
 	c := &client{
-		config:           config,
-		host:             h,
-		dht:              kadDHT,
-		pubsub:           ps,
-		topics:           make(map[string]*pubsub.Topic),
-		subs:             make(map[string]*pubsub.Subscription),
-		peerTracker:      newPeerTracker(),
-		ctx:              ctx,
-		cancel:           cancel,
-		mdnsService:      mdnsService,
-		logger:           clientLogger,
-		routingDiscovery: routingDiscovery,
-		discoverNow:      make(chan struct{}, 1),
+		config:               config,
+		host:                 h,
+		dht:                  kadDHT,
+		pubsub:               ps,
+		topics:               make(map[string]*pubsub.Topic),
+		subs:                 make(map[string]*pubsub.Subscription),
+		peerTracker:          newPeerTracker(),
+		ctx:                  ctx,
+		cancel:               cancel,
+		mdnsService:          mdnsService,
+		logger:               clientLogger,
+		routingDiscovery:     routingDiscovery,
+		discoverNow:          make(chan struct{}, 1),
+		peerDiscoveryTimeout: defaultPeerDiscoveryTimeout,
 
 		peerAddrStreamTimeout: streamTimeout,
 		peerAddrLimiter:       newPeerAddressLimiter(),
@@ -296,6 +307,8 @@ func NewClient(config Config) (Client, error) {
 
 		peerCacheSaveReq:   make(chan struct{}, 1),
 		peerCacheSaveDelay: peerCacheSaveInterval,
+
+		admission: admission,
 	}
 	if config.peerCacheSaveInterval > 0 {
 		c.peerCacheSaveDelay = config.peerCacheSaveInterval
@@ -309,7 +322,12 @@ func NewClient(config Config) (Client, error) {
 	}
 
 	c.connNotifee = &network.NotifyBundle{
-		ConnectedF:    func(_ network.Network, conn network.Conn) { go c.onConnected(conn) },
+		ConnectedF: func(_ network.Network, conn network.Conn) {
+			if c.closeIfRefused(conn) {
+				return
+			}
+			go c.onConnected(conn)
+		},
 		DisconnectedF: func(_ network.Network, conn network.Conn) { go c.onDisconnected(conn) },
 	}
 	h.Network().Notify(c.connNotifee)
@@ -418,48 +436,9 @@ func resolveAllowlist(config Config, log logger, cancel context.CancelFunc) (*pe
 	return allowlist, nil
 }
 
-// createPrivateIPConnectionGater creates a ConnectionGater that blocks private IP ranges.
-// Returns a configured BasicConnectionGater that prevents connections to/from:
-// - RFC1918 private networks (10.x, 172.16-31.x, 192.168.x)
-// - Link-local addresses (169.254.x, fe80::)
-// - Loopback addresses (127.x, ::1)
-// - Shared address space (100.64.x)
-// - IPv6 unique local addresses (fc00::)
-func createPrivateIPConnectionGater(log logger, cancel context.CancelFunc) (*conngater.BasicConnectionGater, error) {
-	ipFilter, err := conngater.NewBasicConnectionGater(nil)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to create connection gater: %w", err)
-	}
-
-	// Standard private IP ranges to block
-	privateRanges := []string{
-		"10.0.0.0/8",     // RFC1918 private network
-		"172.16.0.0/12",  // RFC1918 private network
-		"192.168.0.0/16", // RFC1918 private network
-		"127.0.0.0/8",    // Loopback
-		"169.254.0.0/16", // Link-local
-		"100.64.0.0/10",  // Shared Address Space (RFC6598)
-		"fc00::/7",       // IPv6 Unique Local Addresses
-		"fe80::/10",      // IPv6 Link-Local Addresses
-		"::1/128",        // IPv6 Loopback
-	}
-
-	for _, cidr := range privateRanges {
-		_, ipnet, err := net.ParseCIDR(cidr)
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("failed to parse CIDR %s: %w", cidr, err)
-		}
-		if err := ipFilter.BlockSubnet(ipnet); err != nil {
-			log.Warnf("Failed to block subnet %s: %v", cidr, err)
-		}
-	}
-
-	return ipFilter, nil
-}
-
-func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]libp2p.Option, error) {
+// buildHostOptions returns the libp2p options for the host and the connection
+// gater they install, which the client keeps for its Block and Unblock calls.
+func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]libp2p.Option, *connAdmission, error) {
 	hostOpts := []libp2p.Option{libp2p.Identity(config.PrivateKey)}
 
 	// Explicitly configure only TCP transport to prevent WebRTC's mDNS usage
@@ -478,20 +457,23 @@ func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]l
 	)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to create connection manager: %w", err)
+		return nil, nil, fmt.Errorf("failed to create connection manager: %w", err)
 	}
 
 	hostOpts = append(hostOpts, libp2p.ConnectionManager(connMgr))
 	log.Infof("Connection manager configured: min=%d, max=%d, grace=%v", minConns, maxConns, gracePeriod)
 
-	// Private-IP filter (unless AllowPrivateIPs) and/or the caller's gater.
-	gaters, err := hostGaters(config, log, cancel)
+	// One connection gater on every host: it carries the caller's Block rules
+	// and, unless AllowPrivateIPs is set, the built-in private-range blocks.
+	// A caller-supplied ConnectionGater is consulted after it.
+	admission, err := newConnAdmission(config.AllowPrivateIPs)
 	if err != nil {
-		return nil, err
+		cancel()
+		return nil, nil, err
 	}
-
-	if len(gaters) > 0 {
-		hostOpts = append(hostOpts, libp2p.ConnectionGater(gaters))
+	hostOpts = append(hostOpts, libp2p.ConnectionGater(hostGater(admission, config.ConnectionGater, log)))
+	if !config.AllowPrivateIPs {
+		log.Infof("Private IP connection gater enabled (blocking RFC1918 and local addresses)")
 	}
 
 	// Configure announce addresses if provided (useful for K8s)
@@ -501,7 +483,7 @@ func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]l
 			maddr, err := multiaddr.NewMultiaddr(addrStr)
 			if err != nil {
 				cancel()
-				return nil, fmt.Errorf("invalid announce address %s: %w", addrStr, err)
+				return nil, nil, fmt.Errorf("invalid announce address %s: %w", addrStr, err)
 			}
 			announceAddrs = append(announceAddrs, maddr)
 		}
@@ -517,10 +499,10 @@ func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]l
 	rcmgrOpts, rcmgrErr := resourceManagerOptions(config.ResourceLimits, maxConns)
 	if rcmgrErr != nil {
 		cancel()
-		return nil, rcmgrErr
+		return nil, nil, rcmgrErr
 	}
 
-	return append(hostOpts, rcmgrOpts...), nil
+	return append(hostOpts, rcmgrOpts...), admission, nil
 }
 
 // connManagerSettings returns the connection manager's low and high water
@@ -857,20 +839,39 @@ func (c *client) GetPeers() []PeerInfo {
 	peers := make([]PeerInfo, 0, len(allTopicPeers))
 
 	for _, peerID := range allTopicPeers {
-		conns := c.host.Network().ConnsToPeer(peerID)
-		addrs := make([]string, 0, len(conns))
-		for _, conn := range conns {
-			addrs = append(addrs, conn.RemoteMultiaddr().String())
-		}
-
 		peers = append(peers, PeerInfo{
 			ID:    peerID.String(),
 			Name:  c.peerTracker.getName(peerID),
-			Addrs: addrs,
+			Addrs: remoteAddrs(c.host.Network().ConnsToPeer(peerID)),
 		})
 	}
 
 	return peers
+}
+
+// PeerAddrs returns the remote multiaddrs of the open connections to peerID;
+// see Client.PeerAddrs.
+func (c *client) PeerAddrs(peerID string) []string {
+	id, err := peer.Decode(peerID)
+	if err != nil {
+		return nil
+	}
+	conns := c.host.Network().ConnsToPeer(id)
+	if len(conns) == 0 {
+		return nil
+	}
+	return remoteAddrs(conns)
+}
+
+// remoteAddrs returns the remote multiaddr of each connection, in order. The
+// result is never nil, so GetPeers reports a peer without connections as
+// "Addrs": [].
+func remoteAddrs(conns []network.Conn) []string {
+	addrs := make([]string, 0, len(conns))
+	for _, conn := range conns {
+		addrs = append(addrs, conn.RemoteMultiaddr().String())
+	}
+	return addrs
 }
 
 // GetID returns this peer's ID as a string.
@@ -1065,19 +1066,35 @@ func (c *client) findAndConnectPeers(ctx context.Context, routingDiscovery *drou
 	}
 	c.mu.RUnlock()
 
+	timeout := c.peerDiscoveryTimeout
+	if timeout <= 0 {
+		timeout = defaultPeerDiscoveryTimeout
+	}
+
 	for _, topic := range topicsCopy {
-		peerChan, err := routingDiscovery.FindPeers(ctx, topic)
+		// kad-dht FindProvidersAsync sends on an unbuffered channel and only
+		// abandons that send when ctx is done. The reader gives up at timeout,
+		// so the lookup has to share that deadline and be cancelled when the
+		// reader returns (including when the channel is closed early). Otherwise
+		// a provider found afterwards blocks the query goroutine for the life of
+		// the client. connectToDiscoveredPeer still uses the parent ctx, so a
+		// dial already in progress is not cut off at this deadline.
+		discCtx, cancel := context.WithTimeout(ctx, timeout)
+		peerChan, err := routingDiscovery.FindPeers(discCtx, topic)
 		if err != nil {
+			cancel()
 			continue
 		}
-		go c.processPeerDiscovery(ctx, peerChan)
+		go func(discCtx context.Context, cancel context.CancelFunc, peerChan <-chan peer.AddrInfo) {
+			defer cancel()
+			c.processPeerDiscovery(ctx, discCtx, peerChan)
+		}(discCtx, cancel, peerChan)
 	}
 }
 
-func (c *client) processPeerDiscovery(ctx context.Context, peerChan <-chan peer.AddrInfo) {
-	discCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
+// processPeerDiscovery reads discovered peers until discCtx ends or peerChan
+// closes. ctx is the client context and is used for dials.
+func (c *client) processPeerDiscovery(ctx, discCtx context.Context, peerChan <-chan peer.AddrInfo) {
 	for {
 		select {
 		case <-discCtx.Done():

@@ -47,29 +47,19 @@ func (c *client) DisconnectPeer(ctx context.Context, peerID peer.ID) error {
 	return c.host.Network().ClosePeer(peerID)
 }
 
-// hostGaters returns the connection gaters to install on the host, in the
-// order they are consulted: the private-IP filter unless private IPs are
-// allowed, then the caller's gater if one is configured. libp2p accepts only
-// one gater per host, so buildHostOptions installs them as one gaterChain.
-func hostGaters(config Config, log logger, cancel context.CancelFunc) (gaterChain, error) {
-	var gaters gaterChain
-
-	if !config.AllowPrivateIPs {
-		ipFilter, err := createPrivateIPConnectionGater(log, cancel)
-		if err != nil {
-			return nil, err
-		}
-
-		gaters = append(gaters, ipFilter)
-		log.Infof("Private IP connection gater enabled (blocking RFC1918 and local addresses)")
+// hostGater returns the gater to install on the host: the client's own
+// admission gater (Block rules and, unless private IPs are allowed, the
+// private-range blocks), followed by the caller's gater if one is configured.
+// libp2p accepts only one gater per host, so with a caller gater the two are
+// installed as one gaterChain.
+func hostGater(admission *connAdmission, caller connmgr.ConnectionGater, log logger) connmgr.ConnectionGater {
+	if caller == nil {
+		return admission.gater
 	}
 
-	if config.ConnectionGater != nil {
-		gaters = append(gaters, config.ConnectionGater)
-		log.Infof("Caller-supplied connection gater enabled")
-	}
+	log.Infof("Caller-supplied connection gater enabled")
 
-	return gaters, nil
+	return gaterChain{admission.gater, caller}
 }
 
 // gaterChain admits a connection only if every gater in it does, consulting

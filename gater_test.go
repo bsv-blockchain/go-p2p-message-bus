@@ -97,42 +97,32 @@ func TestGaterChainStopsAtFirstRefusal(t *testing.T) {
 	require.Zero(t, after.calls, "a gater after a refusal must not be consulted")
 }
 
-func TestHostGatersSelection(t *testing.T) {
+func TestHostGaterSelection(t *testing.T) {
 	log := &captureLogger{}
-	noop := func() {}
 	caller := &fixedGater{allow: true}
 
-	t.Run("private IPs allowed and no caller gater installs none", func(t *testing.T) {
-		gaters, err := hostGaters(Config{AllowPrivateIPs: true}, log, noop)
+	t.Run("no caller gater installs the admission gater alone", func(t *testing.T) {
+		admission, err := newConnAdmission(false)
 		require.NoError(t, err)
-		require.Empty(t, gaters)
+
+		require.Same(t, admission.gater, hostGater(admission, nil, log))
 	})
 
-	t.Run("private IPs allowed installs the caller gater alone", func(t *testing.T) {
-		gaters, err := hostGaters(Config{AllowPrivateIPs: true, ConnectionGater: caller}, log, noop)
+	t.Run("admission gater in front of the caller gater", func(t *testing.T) {
+		admission, err := newConnAdmission(false)
 		require.NoError(t, err)
-		require.Len(t, gaters, 1)
-		require.Same(t, caller, gaters[0])
-	})
 
-	t.Run("private IP filter alone without a caller gater", func(t *testing.T) {
-		gaters, err := hostGaters(Config{}, log, noop)
-		require.NoError(t, err)
-		require.Len(t, gaters, 1)
-		require.IsType(t, &conngater.BasicConnectionGater{}, gaters[0])
-	})
+		gater := hostGater(admission, caller, log)
+		chain, ok := gater.(gaterChain)
+		require.True(t, ok)
+		require.Len(t, chain, 2)
+		require.Same(t, admission.gater, chain[0])
+		require.Same(t, caller, chain[1])
 
-	t.Run("private IP filter in front of the caller gater", func(t *testing.T) {
-		gaters, err := hostGaters(Config{ConnectionGater: caller}, log, noop)
-		require.NoError(t, err)
-		require.Len(t, gaters, 2)
-		require.IsType(t, &conngater.BasicConnectionGater{}, gaters[0])
-		require.Same(t, caller, gaters[1])
-
-		// The private-IP filter still refuses a loopback dial even though the
-		// caller's gater would admit it.
+		// The private-range block still refuses a loopback dial even though
+		// the caller's gater would admit it.
 		loopback := multiaddr.StringCast("/ip4/127.0.0.1/tcp/9905")
-		require.False(t, gaters.InterceptAddrDial("", loopback))
+		require.False(t, chain.InterceptAddrDial("", loopback))
 	})
 }
 
