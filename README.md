@@ -387,7 +387,8 @@ _ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, badPeer)
 - The gater's methods sit on the dial and accept path, so they must be fast and must not block
 - Outbound dials are refused before any connection is made. Inbound, an address or subnet ban refuses the connection before any handshake, but a peer-ID ban can only act once the security handshake has authenticated the peer, so each redial from a banned peer ID still costs one handshake
 - `DisconnectPeer` returns an error after `Close`
-- `DisconnectPeer` alone does not keep a peer away: it can redial, and the client redials bootstrap, static and discovered peers within seconds. Refuse the peer in the gater as well
+- `DisconnectPeer` alone does not keep a peer away: the DHT and pubsub can redial any peer within milliseconds, so without a gater block it may have no lasting effect. Refuse the peer in the gater as well
+- `conngater.BasicConnectionGater` admits every outbound connection in `InterceptSecured`, assuming `InterceptPeerDial` already checked it. A dial to the banned peer that passed `InterceptPeerDial` before `BlockPeer` and completes after `DisconnectPeer` therefore survives the ban. For a hard guarantee, also refuse the peer in `InterceptUpgraded`, which the swarm calls for both directions
 - Disconnecting a peer that is not connected is not an error
 
 **Kubernetes Support:**

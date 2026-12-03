@@ -210,10 +210,27 @@ func TestDisconnectPeerClosesConnection(t *testing.T) {
 	require.NoError(t, b.Connect(ctx, loopbackAddr(t, a)))
 	require.Eventually(t, connectedness(a, b), 5*time.Second, 50*time.Millisecond)
 
+	// Assert on the connections that existed before the call, not on the pair
+	// staying disconnected: kad-dht and GossipSub may redial within
+	// microseconds of DisconnectPeer returning.
+	aConns := a.host.Network().ConnsToPeer(b.host.ID())
+	bConns := b.host.Network().ConnsToPeer(a.host.ID())
+	require.NotEmpty(t, aConns)
+	require.NotEmpty(t, bConns)
+
 	require.NoError(t, a.DisconnectPeer(ctx, b.host.ID()))
 
-	require.False(t, connectedness(a, b)(), "DisconnectPeer must close every connection to the peer")
-	require.Eventually(t, func() bool { return !connectedness(b, a)() }, 5*time.Second, 50*time.Millisecond)
+	for _, c := range aConns {
+		require.True(t, c.IsClosed(), "DisconnectPeer must close every connection to the peer")
+	}
+	require.Eventually(t, func() bool {
+		for _, c := range bConns {
+			if !c.IsClosed() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func TestDisconnectPeerNotConnectedIsNoOp(t *testing.T) {
