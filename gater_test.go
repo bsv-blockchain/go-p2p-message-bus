@@ -124,6 +124,48 @@ func TestHostGaterSelection(t *testing.T) {
 		loopback := multiaddr.StringCast("/ip4/127.0.0.1/tcp/9905")
 		require.False(t, chain.InterceptAddrDial("", loopback))
 	})
+
+	t.Run("admission gater in front of the caller gater with private IPs allowed", func(t *testing.T) {
+		admission, err := newConnAdmission(true)
+		require.NoError(t, err)
+		caller := &fixedGater{allow: true}
+
+		chain, ok := hostGater(admission, caller, log).(gaterChain)
+		require.True(t, ok)
+		require.Len(t, chain, 2)
+		require.Same(t, admission.gater, chain[0])
+		require.Same(t, caller, chain[1])
+
+		// No private-range block: both gaters admit a loopback dial.
+		loopback := multiaddr.StringCast("/ip4/127.0.0.1/tcp/9905")
+		require.True(t, chain.InterceptAddrDial("", loopback))
+
+		// A Block rule still refuses a peer the caller's gater admits,
+		// without consulting the caller's gater.
+		blocked := newTestPeerID(t)
+		require.NoError(t, admission.gater.BlockPeer(blocked))
+		calls := caller.calls
+		require.False(t, chain.InterceptPeerDial(blocked))
+		require.Equal(t, calls, caller.calls)
+	})
+}
+
+// Client.BlockPeer is enforced by the client's own gater, which runs in front
+// of a caller gater, so it refuses a peer that the caller's gater admits.
+func TestBlockPeerRefusesPeerCallerGaterAdmits(t *testing.T) {
+	admitAll, err := conngater.NewBasicConnectionGater(nil)
+	require.NoError(t, err)
+
+	target := newGatedClient(t, "target", nil)
+	dialer := newGatedClient(t, "dialer", admitAll)
+
+	require.NoError(t, dialer.BlockPeer(target.host.ID().String()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	require.ErrorIs(t, dialer.Connect(ctx, loopbackAddr(t, target)), swarm.ErrGaterDisallowedConnection)
+	require.False(t, connectedness(dialer, target)())
 }
 
 // libp2p refuses a second ConnectionGater option, so a caller gater combined
