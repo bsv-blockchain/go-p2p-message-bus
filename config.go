@@ -260,8 +260,10 @@ type Config struct {
 	// Must be nil or a usable gater: a typed nil (e.g. a nil
 	// *conngater.BasicConnectionGater) is installed and panics on first use.
 	//
-	// When AllowPrivateIPs is false the private-IP filter is still applied,
-	// in front of this gater: a connection is admitted only if both admit it.
+	// The client's own gater always runs in front of this one, whatever
+	// AllowPrivateIPs is: it holds the Client.Block* rules and, while
+	// AllowPrivateIPs is false, the private-range blocks. A connection is
+	// admitted only if both admit it.
 	//
 	// Pair it with DisconnectPeer (see PeerDisconnector) to drop a peer that
 	// is already connected; the gater only stops it coming back.

@@ -384,7 +384,7 @@ _ = gater.BlockPeer(badPeer)
 _ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, badPeer)
 ```
 
-- Unless `AllowPrivateIPs` is set, the built-in private-IP filter still runs, in front of your gater; a connection is admitted only if both admit it
+- The client's own gater always runs in front of yours, whatever `AllowPrivateIPs` is: it holds the `BlockAddr` / `BlockSubnet` / `BlockPeer` rules and, unless `AllowPrivateIPs` is set, the built-in private-range blocks. A connection is admitted only if both admit it
 - The gater's methods sit on the dial and accept path, so they must be fast and must not block
 - Outbound dials are refused before any connection is made. Inbound, an address or subnet ban refuses the connection before any handshake, but a peer-ID ban can only act once the security handshake has authenticated the peer, so each redial from a banned peer ID still costs one handshake
 - `DisconnectPeer` returns an error after `Close`
