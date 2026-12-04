@@ -249,13 +249,16 @@ type Config struct {
 	// Set to true only for local development or private network deployments
 	AllowPrivateIPs bool
 
-	// ConnectionGater optionally lets the caller refuse connections, e.g. to
-	// enforce its own peer, address or subnet bans. libp2p consults it on
-	// every outbound dial and inbound accept, so its methods must be fast and
-	// must not block. Outbound dials are refused before any connection is
-	// made. Inbound, an address or subnet is refused before any handshake,
-	// but the remote peer ID is only known, and so only refused, after the
-	// security handshake.
+	// ConnectionGater optionally lets the caller refuse connections by its
+	// own admission rules. For plain peer, address or subnet bans use
+	// Client.BlockPeer, BlockAddr and BlockSubnet instead: they also close a
+	// connection whose handshake was under way when the block was added,
+	// while this gater is consulted only during the dial or accept itself.
+	// libp2p consults it on every outbound dial and inbound accept, so its
+	// methods must be fast and must not block. Outbound dials are refused
+	// before any connection is made. Inbound, an address or subnet is
+	// refused before any handshake, but the remote peer ID is only known,
+	// and so only refused, after the security handshake.
 	//
 	// Must be nil or a usable gater: a typed nil (e.g. a nil
 	// *conngater.BasicConnectionGater) is installed and panics on first use.

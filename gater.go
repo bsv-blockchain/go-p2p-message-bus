@@ -19,9 +19,10 @@ type PeerDisconnector interface {
 	// that is not connected is not an error; calling it after Close is.
 	//
 	// Closing a connection does not stop the peer coming back: DHT and pubsub
-	// can redial any peer within milliseconds. Without a gater block,
-	// DisconnectPeer may have no lasting effect. To keep a peer away, refuse
-	// it in Config.ConnectionGater too.
+	// can redial any peer within milliseconds. Without a block,
+	// DisconnectPeer may have no lasting effect. To keep a peer away, use
+	// Client.BlockPeer, which also closes its connections, or refuse it in
+	// Config.ConnectionGater too.
 	DisconnectPeer(ctx context.Context, peerID peer.ID) error
 }
 
