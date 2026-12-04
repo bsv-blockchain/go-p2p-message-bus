@@ -465,12 +465,13 @@ func buildHostOptions(config Config, log logger, cancel context.CancelFunc) ([]l
 
 	// One connection gater on every host: it carries the caller's Block rules
 	// and, unless AllowPrivateIPs is set, the built-in private-range blocks.
+	// A caller-supplied ConnectionGater is consulted after it.
 	admission, err := newConnAdmission(config.AllowPrivateIPs)
 	if err != nil {
 		cancel()
 		return nil, nil, err
 	}
-	hostOpts = append(hostOpts, libp2p.ConnectionGater(admission.gater))
+	hostOpts = append(hostOpts, libp2p.ConnectionGater(hostGater(admission, config.ConnectionGater, log)))
 	if !config.AllowPrivateIPs {
 		log.Infof("Private IP connection gater enabled (blocking RFC1918 and local addresses)")
 	}

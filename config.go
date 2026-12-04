@@ -5,6 +5,7 @@ import (
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -247,6 +248,30 @@ type Config struct {
 	// Default: false (private IPs filtered for production safety)
 	// Set to true only for local development or private network deployments
 	AllowPrivateIPs bool
+
+	// ConnectionGater optionally lets the caller refuse connections by its
+	// own admission rules. For plain peer, address or subnet bans use
+	// Client.BlockPeer, BlockAddr and BlockSubnet instead: they also close a
+	// connection whose handshake was under way when the block was added,
+	// while this gater is consulted only during the dial or accept itself.
+	// libp2p consults it on every outbound dial and inbound accept, so its
+	// methods must be fast and must not block. Outbound dials are refused
+	// before any connection is made. Inbound, an address or subnet is
+	// refused before any handshake, but the remote peer ID is only known,
+	// and so only refused, after the security handshake.
+	//
+	// Must be nil or a usable gater: a typed nil (e.g. a nil
+	// *conngater.BasicConnectionGater) is installed and panics on first use.
+	//
+	// The client's own gater always runs in front of this one, whatever
+	// AllowPrivateIPs is: it holds the Client.Block* rules and, while
+	// AllowPrivateIPs is false, the private-range blocks. A connection is
+	// admitted only if both admit it.
+	//
+	// Pair it with DisconnectPeer (see PeerDisconnector) to drop a peer that
+	// is already connected; the gater only stops it coming back.
+	// Default: nil (no caller gater).
+	ConnectionGater connmgr.ConnectionGater
 
 	// MaxConnections is the high water mark for total peer connections.
 	// When this limit is reached, the connection manager will prune low-value connections

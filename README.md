@@ -366,6 +366,34 @@ client, err := p2p.NewClient(p2p.Config{
 
 `MaxMessageSize` overrides the pubsub wire limit (default 1MiB), but it limits whole RPC frames, not single messages. A peer packs several messages and control traffic into one frame sized by its own limit, and a frame over the receiver's limit resets the stream. That cuts both ways: lowered, you reset streams from peers on the default; raised, peers on the default reset the streams you send larger frames on. Change it only when every peer on the network runs the same limit; use `TopicValidators` to bound message sizes.
 
+**Custom Connection Gating and Dropping Peers:**
+
+For plain peer, IP and subnet bans, use the client's own `BlockPeer`, `BlockAddr` and `BlockSubnet` (see **BlockAddr / BlockSubnet / BlockPeer** below). They refuse new connections and close the open ones, and they also close a connection whose handshake was already under way when the block was added.
+
+`ConnectionGater` takes any libp2p `connmgr.ConnectionGater`, which libp2p consults on every outbound dial and inbound accept. Use it for admission rules that a ban list can't express. `DisconnectPeer` closes the connections to a peer without banning it, or drops a peer you have just refused in your own gater. It is not part of `Client`, so reach it through the `PeerDisconnector` interface:
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:            "node1",
+    PrivateKey:      privKey,
+    ConnectionGater: myGater, // your connmgr.ConnectionGater
+})
+
+// Ban a peer: refuse it from now on and drop its current connections.
+_ = client.BlockPeer(badPeer.String())
+
+// Drop a peer without banning it; it may reconnect at once.
+_ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, otherPeer)
+```
+
+- The client's own gater always runs in front of yours, whatever `AllowPrivateIPs` is: it holds the `BlockAddr` / `BlockSubnet` / `BlockPeer` rules and, unless `AllowPrivateIPs` is set, the built-in private-range blocks. A connection is admitted only if both admit it
+- The gater's methods sit on the dial and accept path, so they must be fast and must not block
+- Outbound dials are refused before any connection is made. Inbound, an address or subnet ban refuses the connection before any handshake, but a peer-ID ban can only act once the security handshake has authenticated the peer, so each redial from a banned peer ID still costs one handshake
+- `DisconnectPeer` returns `ErrClientClosed` after `Close`
+- `DisconnectPeer` alone does not keep a peer away: the DHT and pubsub can redial any peer within milliseconds, so without a block it may have no lasting effect. To keep the peer away, use `BlockPeer`, which also closes its connections, or refuse it in your gater as well
+- A ban in your own gater can miss one connection; the client's `Block*` rules don't have this gap. `conngater.BasicConnectionGater` admits every outbound connection in `InterceptSecured`, assuming `InterceptPeerDial` already checked it. A dial to the banned peer that passed `InterceptPeerDial` before `gater.BlockPeer` and completes after `DisconnectPeer` therefore survives the ban. For a hard guarantee, also refuse the peer in `InterceptUpgraded`, which the swarm calls for both directions
+- Disconnecting a peer that is not connected is not an error
+
 **Kubernetes Support:**
 
 The `AnnounceAddrs` field allows you to specify the external addresses that your peer should advertise. This is essential in Kubernetes where the pod's internal IP differs from the externally accessible address:
@@ -466,7 +494,7 @@ Enforce a ban list at connection admission rather than only on the message path.
 
 These rules govern who this node is connected to, not whose messages it sees: GossipSub relays messages, so a blocked peer's messages can still arrive through other neighbours. A relayed connection's remote address is the relay's, so an IP or subnet rule that covers a relay drops every connection through it, and a host that comes in through a relay is refused only by `BlockPeer`.
 
-Rules live in memory and are lost on `Close`; a caller that persists its ban list re-applies it after `NewClient`. `UnblockSubnet` removes only the exact rule given; it does not split a wider one. While `AllowPrivateIPs` is false the private, loopback and link-local ranges are built-in rules on the same gater, and no unblock call lifts them. Invalid input returns `ErrInvalidIP`, `ErrInvalidSubnet` or an error wrapping `ErrInvalidPeerID`. All six are safe for concurrent use and after `Close`.
+Rules live in memory and are lost on `Close`; a caller that persists its ban list re-applies it after `NewClient`. `UnblockSubnet` removes only the exact rule given; it does not split a wider one. While `AllowPrivateIPs` is false the private, loopback and link-local ranges are built-in rules on the same gater, and no unblock call lifts them. Invalid input returns `ErrInvalidIP`, `ErrInvalidSubnet` or an error wrapping `ErrInvalidPeerID`. All six are safe for concurrent use and after `Close`. For admission rules that a ban list can't express, see `ConnectionGater` under **Custom Connection Gating and Dropping Peers**.
 
 **GetID**
 
