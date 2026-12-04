@@ -16,7 +16,8 @@ import (
 // of Client.
 type PeerDisconnector interface {
 	// DisconnectPeer closes every connection to peerID. Disconnecting a peer
-	// that is not connected is not an error; calling it after Close is.
+	// that is not connected is not an error; after Close it returns
+	// ErrClientClosed.
 	//
 	// Closing a connection does not stop the peer coming back: DHT and pubsub
 	// can redial any peer within milliseconds. Without a block,
@@ -28,8 +29,8 @@ type PeerDisconnector interface {
 
 var _ PeerDisconnector = (*client)(nil)
 
-// errClientClosed is returned by DisconnectPeer after Close.
-var errClientClosed = errors.New("client is closed")
+// ErrClientClosed is returned by PeerDisconnector.DisconnectPeer after Close.
+var ErrClientClosed = errors.New("client is closed")
 
 // DisconnectPeer closes every connection to peerID. See PeerDisconnector.
 func (c *client) DisconnectPeer(ctx context.Context, peerID peer.ID) error {
@@ -42,7 +43,7 @@ func (c *client) DisconnectPeer(ctx context.Context, peerID peer.ID) error {
 	c.mu.RUnlock()
 
 	if closed {
-		return errClientClosed
+		return ErrClientClosed
 	}
 
 	return c.host.Network().ClosePeer(peerID)

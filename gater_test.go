@@ -246,7 +246,7 @@ func TestDisconnectPeerAfterCloseErrors(t *testing.T) {
 
 	require.NoError(t, a.Close())
 
-	require.ErrorIs(t, a.DisconnectPeer(context.Background(), b.host.ID()), errClientClosed)
+	require.ErrorIs(t, a.DisconnectPeer(context.Background(), b.host.ID()), ErrClientClosed)
 }
 
 func TestClientImplementsPeerDisconnector(t *testing.T) {

@@ -389,7 +389,7 @@ _ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, otherPeer)
 - The client's own gater always runs in front of yours, whatever `AllowPrivateIPs` is: it holds the `BlockAddr` / `BlockSubnet` / `BlockPeer` rules and, unless `AllowPrivateIPs` is set, the built-in private-range blocks. A connection is admitted only if both admit it
 - The gater's methods sit on the dial and accept path, so they must be fast and must not block
 - Outbound dials are refused before any connection is made. Inbound, an address or subnet ban refuses the connection before any handshake, but a peer-ID ban can only act once the security handshake has authenticated the peer, so each redial from a banned peer ID still costs one handshake
-- `DisconnectPeer` returns an error after `Close`
+- `DisconnectPeer` returns `ErrClientClosed` after `Close`
 - `DisconnectPeer` alone does not keep a peer away: the DHT and pubsub can redial any peer within milliseconds, so without a block it may have no lasting effect. To keep the peer away, use `BlockPeer`, which also closes its connections, or refuse it in your gater as well
 - A ban in your own gater can miss one connection; the client's `Block*` rules don't have this gap. `conngater.BasicConnectionGater` admits every outbound connection in `InterceptSecured`, assuming `InterceptPeerDial` already checked it. A dial to the banned peer that passed `InterceptPeerDial` before `gater.BlockPeer` and completes after `DisconnectPeer` therefore survives the ban. For a hard guarantee, also refuse the peer in `InterceptUpgraded`, which the swarm calls for both directions
 - Disconnecting a peer that is not connected is not an error
