@@ -13,9 +13,10 @@ import (
 // budget in backoff.go (MaxBackoffAttempts, TimeToLive) behind
 // maxResetsPerCooldown and resetCooldown, the dead-peer handling that
 // resetPeerStreams works around, and the EvtPeerProtocolsUpdated path that
-// repairWriter uses. On an upgrade, re-check each against the new source (and
-// whether the upstream fix landed, which would make the watchdog unnecessary),
-// then update the references in topic_peer_watchdog.go and this pin.
+// repairWriter uses. On an upgrade, re-check each against the new source, and
+// whether the upstream fix (libp2p/go-libp2p-pubsub#738) landed: it removes the
+// stream reset race and may make the watchdog unnecessary. Then update the
+// references in topic_peer_watchdog.go and this pin.
 func TestPubSubVersionPinned(t *testing.T) {
 	info, ok := debug.ReadBuildInfo()
 	require.True(t, ok, "no build info")

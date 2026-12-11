@@ -652,8 +652,10 @@ func connIDs(conns []network.Conn) []string {
 // handles its own writer's death locally, before the remote's new hello can
 // arrive. The remote can still process our new hello before its own writer's
 // death (pubsub reads the two from independent queues) and keep a stale view
-// of us that this side cannot see. Only the upstream fix closes that; until
-// then such a remote recovers on its next new session.
+// of us that this side cannot see. Only the upstream fix closes that
+// (libp2p/go-libp2p-pubsub#738 keeps a still-connected peer's subscriptions
+// when its writer is respawned); until then such a remote recovers on its next
+// new session.
 func resetPeerStreams(conns []network.Conn) int {
 	reset := 0
 

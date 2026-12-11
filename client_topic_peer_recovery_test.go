@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -399,4 +400,42 @@ func TestTopicPeerRecoveryRebuildsExhaustedWriter(t *testing.T) {
 		10*time.Second, 100*time.Millisecond, "node-a must have a writer to node-b again")
 	require.True(t, receives(t, a, bMsgs, 15*time.Second), "node-a's messages must reach node-b again")
 	require.ElementsMatch(t, before, connIDs(peerConns(a, bID)), "recovery must keep the existing connection")
+}
+
+// TestTopicPeerNoopResetSpendsNoBudget drives a real client through a reset
+// that has nothing to reset: a managed peer that is connected (inbound only)
+// but speaks no gossipsub, so there are no gossipsub streams. The attempt must
+// keep the connection, fire no OnTopicPeerReset, spend no cooldown budget, and
+// still count towards the per-topic give-up.
+func TestTopicPeerNoopResetSpendsNoBudget(t *testing.T) {
+	key, err := GeneratePrivateKey()
+	require.NoError(t, err)
+
+	a, _ := startTopicClient(t, "node-a", key, nil)
+
+	// node-a has no managed peers, so its own watchdog goroutine never starts
+	// and the callback can be set without racing it.
+	callbacks := 0
+	a.config.OnTopicPeerReset = func(string, []string) { callbacks++ }
+
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+
+	require.NoError(t, h.Connect(context.Background(), peer.AddrInfo{ID: a.host.ID(), Addrs: a.host.Addrs()}))
+	require.Eventually(t, func() bool { return a.host.Network().Connectedness(h.ID()) == network.Connected },
+		5*time.Second, 50*time.Millisecond)
+	before := connIDs(peerConns(a, h.ID()))
+
+	w := newTopicPeerWatchdog(defaultTopicPeerRecoveryGrace, defaultTopicPeerRecoveryMinInterval, true)
+	managed := []peer.AddrInfo{{ID: h.ID()}}
+	now := time.Now()
+
+	a.checkTopicPeers(w, managed, now)
+	a.checkTopicPeers(w, managed, now.Add(defaultTopicPeerRecoveryGrace))
+
+	require.Zero(t, callbacks, "a reset that did nothing must not be reported")
+	require.Zero(t, w.cooldownResets[h.ID()], "a reset that did nothing must not spend cooldown budget")
+	require.Equal(t, 1, w.consecutiveResets[h.ID()][recoveryTopic], "it must count towards the per-topic give-up")
+	require.ElementsMatch(t, before, connIDs(peerConns(a, h.ID())), "the connection must be kept")
 }

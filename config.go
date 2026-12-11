@@ -380,7 +380,8 @@ type Config struct {
 	// inbound and gets the stream reset, not close-and-redial. A stream reset can
 	// leave the remote's view of us stale if the remote handles our new hello
 	// before its own writer's death; this side cannot see that, and the remote
-	// recovers on its next new session.
+	// recovers on its next new session. The upstream fix,
+	// libp2p/go-libp2p-pubsub#738, removes this race.
 	// Each round also rebuilds a missing gossipsub writer to a connected managed
 	// peer, with a per-peer backoff, without closing the connection.
 	// Default: false (recovery enabled).
