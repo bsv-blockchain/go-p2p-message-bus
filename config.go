@@ -5,6 +5,7 @@ import (
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -66,7 +67,8 @@ type Config struct {
 	Port int
 
 	// PeerCacheTTL is the duration after which unseen peers are removed from the cache.
-	// Peers not seen for longer than this duration will be evicted on next cache load.
+	// Peers not seen for longer than this duration are dropped when the cache is
+	// loaded or saved.
 	// If not provided or zero, defaults to 24 hours (same as go-ethereum).
 	// Set to a negative value to disable TTL-based eviction.
 	PeerCacheTTL time.Duration
@@ -208,6 +210,11 @@ type Config struct {
 	// unexported because production peers must agree on the default.
 	peerAddressStreamTimeout time.Duration
 
+	// peerCacheSaveInterval overrides how long peer cache save requests are
+	// coalesced before one write. Zero means peerCacheSaveInterval. Tests
+	// shorten it.
+	peerCacheSaveInterval time.Duration
+
 	// DHTCleanupInterval is the interval at which the DHT's ProviderManager performs
 	// garbage collection of expired provider records. The cleanup involves querying all
 	// provider records and removing expired entries.
@@ -242,6 +249,30 @@ type Config struct {
 	// Set to true only for local development or private network deployments
 	AllowPrivateIPs bool
 
+	// ConnectionGater optionally lets the caller refuse connections by its
+	// own admission rules. For plain peer, address or subnet bans use
+	// Client.BlockPeer, BlockAddr and BlockSubnet instead: they also close a
+	// connection whose handshake was under way when the block was added,
+	// while this gater is consulted only during the dial or accept itself.
+	// libp2p consults it on every outbound dial and inbound accept, so its
+	// methods must be fast and must not block. Outbound dials are refused
+	// before any connection is made. Inbound, an address or subnet is
+	// refused before any handshake, but the remote peer ID is only known,
+	// and so only refused, after the security handshake.
+	//
+	// Must be nil or a usable gater: a typed nil (e.g. a nil
+	// *conngater.BasicConnectionGater) is installed and panics on first use.
+	//
+	// The client's own gater always runs in front of this one, whatever
+	// AllowPrivateIPs is: it holds the Client.Block* rules and, while
+	// AllowPrivateIPs is false, the private-range blocks. A connection is
+	// admitted only if both admit it.
+	//
+	// Pair it with DisconnectPeer (see PeerDisconnector) to drop a peer that
+	// is already connected; the gater only stops it coming back.
+	// Default: nil (no caller gater).
+	ConnectionGater connmgr.ConnectionGater
+
 	// MaxConnections is the high water mark for total peer connections.
 	// When this limit is reached, the connection manager will prune low-value connections
 	// (DHT routing peers) while protecting high-value peers (topic mesh peers).
@@ -259,6 +290,15 @@ type Config struct {
 	// This prevents rapid connect/disconnect cycles.
 	// If not provided or zero, defaults to 20 seconds.
 	ConnectionGracePeriod time.Duration
+
+	// ResourceLimits optionally overrides the libp2p resource manager's limits:
+	// system-wide connection, stream and file-descriptor caps, per-peer caps,
+	// and per-subnet connection caps. Unset fields keep go-libp2p's defaults,
+	// which are auto-scaled to the host's memory and file-descriptor limits and
+	// can be low on small hosts. Nodes that take heavy inbound churn, such as
+	// bootstrap or DHT server nodes, should set ConnsInbound explicitly.
+	// The effective system limits are logged at startup. See ResourceLimits.
+	ResourceLimits ResourceLimits
 
 	// EnablePeerScoring turns on GossipSub peer scoring using the library's built-in
 	// defaults (DefaultPeerScoreParams / DefaultPeerScoreThresholds). Peer scoring is
@@ -369,4 +409,35 @@ type Config struct {
 	// metrics. It runs on the watchdog goroutine and must not block; a panic in
 	// it is recovered and logged.
 	OnTopicPeerReset func(peerID string, topics []string)
+
+	// TopicValidators optionally validates messages per topic before GossipSub
+	// delivers or forwards them. The key is the topic name exactly as passed to
+	// Subscribe and Publish. Without a validator a topic accepts any signed
+	// message up to the pubsub wire limit and relays it to its mesh peers before
+	// the subscriber ever sees it, so caps applied after Subscribe protect only
+	// this node, never the network.
+	//
+	// Each validator bounds the payload size and may run a further check; see
+	// TopicValidator. A failing message is rejected (ValidationReject), so it is
+	// neither delivered nor forwarded. With peer scoring on, pubsub charges the
+	// rejection to the peer that forwarded the message, and only on topics whose
+	// TopicScoreParams weight invalid deliveries. Messages the AllowedPublisherIDs
+	// filter drops are ignored, never rejected. Local publishes pass the same
+	// validator, and a rejected Publish returns a pubsub.ValidationError.
+	// Rejections are logged as one aggregate line per topic per interval.
+	TopicValidators map[string]TopicValidator
+
+	// MaxMessageSize optionally overrides the pubsub wire limit (default 1MiB,
+	// pubsub.DefaultMaxMessageSize). Zero keeps the default.
+	//
+	// This limit bounds whole RPC frames, not single messages: a peer packs
+	// several messages, IWANT replies and control traffic into one frame, sized
+	// by its own limit. A frame over this node's limit resets the stream from
+	// that peer, dropping everything in flight on it. The mismatch bites in both
+	// directions: lowered below what other peers use, this node resets their
+	// streams; raised above it, peers still on the default reset the streams
+	// this node sends larger frames on. Use TopicValidators to bound message
+	// sizes, and change this only on a network where every peer runs the same
+	// limit.
+	MaxMessageSize int
 }

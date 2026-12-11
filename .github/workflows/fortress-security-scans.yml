@@ -98,7 +98,8 @@ jobs:
   security-scans:
     name: 🔒 Security Scans
     runs-on: ${{ inputs.primary-runner }}
-    timeout-minutes: 10
+    # Minutes, from SECURITY_SCAN_TIMEOUT_MINUTES (10-security.env); override in 90-project.env.
+    timeout-minutes: ${{ fromJSON(fromJSON(inputs.env-json).SECURITY_SCAN_TIMEOUT_MINUTES || '10') }}
     if: ${{ inputs.enable-nancy || inputs.enable-govulncheck || inputs.enable-gitleaks || inputs.enable-osv }}
     permissions:
       contents: read # All scans
@@ -854,7 +855,7 @@ jobs:
         # Scanning hiccup must not fail the security job.
         if: always() && inputs.enable-osv && hashFiles('osv-results.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: osv-results.sarif
           category: osv-scanner

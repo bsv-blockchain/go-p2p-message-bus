@@ -8,7 +8,7 @@
 
 <a href="https://github.com/bsv-blockchain/go-p2p-message-bus/releases"><img src="https://img.shields.io/github/release-pre/bsv-blockchain/go-p2p-message-bus?include_prereleases&style=flat-square&logo=github&color=black" alt="Release"></a>
 <a href="https://golang.org/"><img src="https://img.shields.io/github/go-mod/go-version/bsv-blockchain/go-p2p-message-bus?style=flat-square&logo=go&color=00ADD8" alt="Go Version"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-OpenBSV-blue?style=flat-square&logo=springsecurity&logoColor=white" alt="License"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square&logo=springsecurity&logoColor=white" alt="License"></a>
 
 <br/>
 
@@ -259,10 +259,48 @@ client, err := p2p.NewPeer(p2p.Config{
 ```
 
 When enabled:
-- Connected peers are automatically saved to the specified file
+- Connected topic peers are saved to the specified file, at most once every 30 seconds
+- Each save merges into the existing file: peers not connected right now are kept until they are older than `PeerCacheTTL` (default 24h), and the newest 100 peers are kept
+- Only peers that have sent a valid message are cached; announcing a topic subscription is not enough
+- The file is replaced atomically (written to a temporary file in the same directory, then renamed), so its directory must be writable; it is also saved once more on `Close`
 - On restart, the client will reconnect to previously known peers
 - This significantly speeds up network reconnection
 - If not provided, peer caching is disabled
+
+**Resource Manager Limits:**
+
+The libp2p resource manager caps connections, streams and file descriptors. By default go-libp2p auto-scales these limits to the host's memory and file-descriptor limits, so the inbound connection limit can land in the low hundreds on a small host. Nodes that take heavy inbound churn, such as bootstrap or DHT server nodes, should set the limits explicitly with `ResourceLimits`:
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:       "bootstrap1",
+    PrivateKey: privKey,
+    ResourceLimits: p2p.ResourceLimits{
+        Conns:        8192, // system-wide, inbound + outbound; must be >= MaxConnections
+        ConnsInbound: 4096,
+        FD:           8192,
+        // Optional per-subnet caps; a non-empty list replaces go-libp2p's default for that family.
+        IPv4SubnetLimits: []p2p.SubnetConnLimit{{PrefixLength: 32, Conns: 8}, {PrefixLength: 24, Conns: 32}},
+    },
+})
+```
+
+| Field | Scope | go-libp2p default when unset |
+|---|---|---|
+| `Conns`, `ConnsInbound`, `ConnsOutbound` | system | auto-scaled |
+| `Streams`, `StreamsInbound`, `StreamsOutbound` | system | auto-scaled |
+| `FD` | system | auto-scaled |
+| `PeerConns`, `PeerConnsInbound`, `PeerStreamsInbound` | each peer | auto-scaled |
+| `IPv4SubnetLimits` | each IPv4 subnet | 8 connections per address (/32) |
+| `IPv6SubnetLimits` | each IPv6 subnet | 8 per /56, 64 per /48 |
+
+- Zero (or an empty list) keeps the go-libp2p default for that field; a zero `ResourceLimits` leaves the resource manager entirely to go-libp2p, as before
+- Overrides apply on top of the auto-scaled defaults, so setting one field never changes another (raising `Conns` does not raise `ConnsOutbound`)
+- An inbound or outbound limit you set can't exceed its total, whether the total is set or auto-scaled: raising `ConnsInbound` above the auto-scaled `Conns` needs `Conns` set too, otherwise libp2p would silently cap it. Lowering only a total is fine; libp2p caps the unset directional limits at it
+- `FD` also caps inbound connections (each TCP connection holds a file descriptor), so raise it together with `ConnsInbound`
+- `NewClient` rejects negative values, a set inbound/outbound part larger than its effective total (`ConnsInbound > Conns`, `StreamsInbound > Streams`, `PeerConnsInbound > PeerConns`, ...), `Conns` below `MaxConnections`, and subnet entries with an out-of-range prefix or a non-positive count
+- The effective system limits are logged once at startup: `Resource manager system limits: conns=... inbound=... outbound=... streams=... fd=... memory=...`
+- The `libp2p_rcmgr_*` Prometheus metrics keep working and report the effective limits
 
 **Restricting Which Peers You Accept Messages From:**
 
@@ -292,6 +330,69 @@ When set:
 - An entry that is not a valid peer ID makes `NewClient` fail
 
 Filtering is on the authenticated libp2p peer ID of the message author, so it cannot be bypassed by a peer claiming another peer's `Name`. Note that this is an identity filter, not a content filter, and it does not protect against a compromised key belonging to a listed peer. It filters on authorship, not on freshness or liveness: a message an allowlisted publisher authored once can be replayed by any peer and will be delivered as new once libp2p's seen-cache window for it has passed, so reject stale or duplicate work at the application layer if that matters.
+
+**Validating Messages Before They Are Relayed:**
+
+GossipSub forwards a message to the mesh before `Subscribe` hands it to you, so a size check in your subscriber protects only your own node. `TopicValidators` runs before delivery and before forwarding:
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:       "node1",
+    PrivateKey: privKey,
+    TopicValidators: map[string]p2p.TopicValidator{
+        "myapp-block": {
+            MaxPayloadSize: 10 * 1024,
+            // Optional, runs on the decoded payload; must be cheap, non-blocking,
+            // and must not modify data (subscribers receive the same slice).
+            Validate: func(ctx context.Context, from peer.ID, data []byte) pubsub.ValidationResult {
+                if !json.Valid(data) {
+                    return pubsub.ValidationReject
+                }
+                return pubsub.ValidationAccept
+            },
+        },
+    },
+})
+```
+
+- The key is the topic name exactly as passed to `Subscribe` and `Publish`
+- `MaxPayloadSize` is required. The raw envelope is size-checked before it is decoded, so an oversized message costs no decoding work
+- A failing message is rejected: it is neither delivered nor forwarded. With peer scoring on, pubsub charges the rejection to the peer that forwarded it, on topics whose score params weight invalid deliveries. `Validate` may return `ValidationIgnore` instead to drop without penalty
+- Messages the `AllowedPublisherIDs` filter drops are ignored, never rejected, so the allowlist's no-penalty promise holds
+- `Publish` sends `Name` sanitized to 64 printable bytes, the form receivers keep anyway, so a long name cannot push a payload over the limit
+- `Validate` receives the authenticated author's peer ID, not the peer that forwarded the message
+- Your own publishes pass the same validator; a rejected `Publish` returns a `pubsub.ValidationError`
+- Rejections are logged as one aggregate line per topic per interval: `Dropped N message(s) on topic <topic> that failed validation since the last report`
+
+`MaxMessageSize` overrides the pubsub wire limit (default 1MiB), but it limits whole RPC frames, not single messages. A peer packs several messages and control traffic into one frame sized by its own limit, and a frame over the receiver's limit resets the stream. That cuts both ways: lowered, you reset streams from peers on the default; raised, peers on the default reset the streams you send larger frames on. Change it only when every peer on the network runs the same limit; use `TopicValidators` to bound message sizes.
+
+**Custom Connection Gating and Dropping Peers:**
+
+For plain peer, IP and subnet bans, use the client's own `BlockPeer`, `BlockAddr` and `BlockSubnet` (see **BlockAddr / BlockSubnet / BlockPeer** below). They refuse new connections and close the open ones, and they also close a connection whose handshake was already under way when the block was added.
+
+`ConnectionGater` takes any libp2p `connmgr.ConnectionGater`, which libp2p consults on every outbound dial and inbound accept. Use it for admission rules that a ban list can't express. `DisconnectPeer` closes the connections to a peer without banning it, or drops a peer you have just refused in your own gater. It is not part of `Client`, so reach it through the `PeerDisconnector` interface:
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:            "node1",
+    PrivateKey:      privKey,
+    ConnectionGater: myGater, // your connmgr.ConnectionGater
+})
+
+// Ban a peer: refuse it from now on and drop its current connections.
+_ = client.BlockPeer(badPeer.String())
+
+// Drop a peer without banning it; it may reconnect at once.
+_ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, otherPeer)
+```
+
+- The client's own gater always runs in front of yours, whatever `AllowPrivateIPs` is: it holds the `BlockAddr` / `BlockSubnet` / `BlockPeer` rules and, unless `AllowPrivateIPs` is set, the built-in private-range blocks. A connection is admitted only if both admit it
+- The gater's methods sit on the dial and accept path, so they must be fast and must not block
+- Outbound dials are refused before any connection is made. Inbound, an address or subnet ban refuses the connection before any handshake, but a peer-ID ban can only act once the security handshake has authenticated the peer, so each redial from a banned peer ID still costs one handshake
+- `DisconnectPeer` returns `ErrClientClosed` after `Close`
+- `DisconnectPeer` alone does not keep a peer away: the DHT and pubsub can redial any peer within milliseconds, so without a block it may have no lasting effect. To keep the peer away, use `BlockPeer`, which also closes its connections, or refuse it in your gater as well
+- A ban in your own gater can miss one connection; the client's `Block*` rules don't have this gap. `conngater.BasicConnectionGater` admits every outbound connection in `InterceptSecured`, assuming `InterceptPeerDial` already checked it. A dial to the banned peer that passed `InterceptPeerDial` before `gater.BlockPeer` and completes after `DisconnectPeer` therefore survives the ban. For a hard guarantee, also refuse the peer in `InterceptUpgraded`, which the swarm calls for both directions
+- Disconnecting a peer that is not connected is not an error
 
 **Kubernetes Support:**
 
@@ -368,7 +469,32 @@ Publishes a message to a topic. The message is broadcast to all peers subscribed
 func (c *Client) GetPeers() []PeerInfo
 ```
 
-Returns information about all known peers on subscribed topics.
+Returns the peers that authored a message on a joined topic and are connected now or were heard from within the last hour. At most 10,000 such authors are tracked; connected ones are always kept.
+
+**PeerAddrs**
+
+```go
+func (c *Client) PeerAddrs(peerID string) []string
+```
+
+Returns the remote multiaddrs of the open connections to one peer, the same strings `GetPeers` reports as `Addrs`, or `nil` if there are none or `peerID` does not decode. It reads only the connection table, so its cost is proportional to that peer's connections rather than to the tracked authors, and it also covers connected peers that have never authored a message. Use it instead of scanning `GetPeers` when checking one peer at a time; `len(c.PeerAddrs(id)) > 0` tells whether the peer is connected.
+
+**BlockAddr / BlockSubnet / BlockPeer**
+
+```go
+func (c *Client) BlockAddr(ip net.IP) error
+func (c *Client) UnblockAddr(ip net.IP) error
+func (c *Client) BlockSubnet(ipnet *net.IPNet) error
+func (c *Client) UnblockSubnet(ipnet *net.IPNet) error
+func (c *Client) BlockPeer(peerID string) error
+func (c *Client) UnblockPeer(peerID string) error
+```
+
+Enforce a ban list at connection admission rather than only on the message path. A block refuses new connections in both directions, dialed in or out, and closes the open connections it matches: `BlockAddr` those whose remote IP is `ip` (an IPv4 address and its IPv4-mapped IPv6 form are the same), `BlockSubnet` those whose remote IP is inside `ipnet` (host bits are ignored), `BlockPeer` every connection to that peer on any address. A connection whose handshake was already under way when the block was added is closed as soon as it completes.
+
+These rules govern who this node is connected to, not whose messages it sees: GossipSub relays messages, so a blocked peer's messages can still arrive through other neighbours. A relayed connection's remote address is the relay's, so an IP or subnet rule that covers a relay drops every connection through it, and a host that comes in through a relay is refused only by `BlockPeer`.
+
+Rules live in memory and are lost on `Close`; a caller that persists its ban list re-applies it after `NewClient`. `UnblockSubnet` removes only the exact rule given; it does not split a wider one. While `AllowPrivateIPs` is false the private, loopback and link-local ranges are built-in rules on the same gater, and no unblock call lifts them. Invalid input returns `ErrInvalidIP`, `ErrInvalidSubnet` or an error wrapping `ErrInvalidPeerID`. All six are safe for concurrent use and after `Close`. For admission rules that a ban list can't express, see `ConnectionGater` under **Custom Connection Gating and Dropping Peers**.
 
 **GetID**
 
@@ -629,4 +755,4 @@ The most basic way to show your support is to star :star2: the project, or to ra
 
 ## 📝 License
 
-[![License](https://img.shields.io/badge/license-OpenBSV-blue?style=flat&logo=springsecurity&logoColor=white)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat&logo=springsecurity&logoColor=white)](LICENSE)
