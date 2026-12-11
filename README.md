@@ -394,6 +394,33 @@ _ = client.(p2p.PeerDisconnector).DisconnectPeer(ctx, otherPeer)
 - A ban in your own gater can miss one connection; the client's `Block*` rules don't have this gap. `conngater.BasicConnectionGater` admits every outbound connection in `InterceptSecured`, assuming `InterceptPeerDial` already checked it. A dial to the banned peer that passed `InterceptPeerDial` before `gater.BlockPeer` and completes after `DisconnectPeer` therefore survives the ban. For a hard guarantee, also refuse the peer in `InterceptUpgraded`, which the swarm calls for both directions
 - Disconnecting a peer that is not connected is not an error
 
+**Recovering Managed Peers Missing From Topics:**
+
+go-libp2p-pubsub keys its peer state by peer ID. When a node with a fixed identity restarts while its old process is still connected (a Kubernetes rolling update, for example), the old session's teardown can wipe the subscriptions the new session just announced, and the peer stays connected but out of every topic. A watchdog, on by default, watches the explicitly configured `BootstrapPeers` and `StaticPeers` (never the default IPFS bootstrap nodes) and rebuilds the gossipsub session of one that stays connected but missing from a topic you subscribe to:
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:        "node1",
+    PrivateKey:  privKey,
+    StaticPeers: clusterPeers,
+    // Every managed peer runs the same software and subscribes to our topics,
+    // so act even on a peer this process has never seen in a topic.
+    ManagedPeersShareTopics: true,
+    OnTopicPeerReset: func(peerID string, topics []string) {
+        resetCounter.Inc() // metrics only; must not block
+    },
+})
+
+// Topic membership, for metrics or health checks.
+peers := client.(p2p.TopicPeerLister).TopicPeers("my-topic")
+```
+
+- A peer is reset once it has been missing from a subscribed topic for `TopicPeerRecoveryGrace` (default 30s). Topics you only publish to are ignored
+- A reset closes the connection and redials when we dialed the peer and it does not relay for us; otherwise it resets only the gossipsub streams and keeps the connection. Either way it briefly interrupts every topic shared with that peer
+- Resets of one peer are at least `TopicPeerRecoveryMinInterval` (default 2m) apart, at most two per eleven minutes, and at most three per topic until the peer reappears in it or reconnects
+- Without `ManagedPeersShareTopics`, a peer is watched on a topic only after this process has seen it there, so a pure bootstrap server is left alone, but a process that starts up already facing the stale state cannot repair it
+- `DisableTopicPeerRecovery` turns the watchdog off. `TopicPeers` is not part of `Client`; reach it through the `TopicPeerLister` interface. It returns `nil` for a topic the client has not joined
+
 **Kubernetes Support:**
 
 The `AnnounceAddrs` field allows you to specify the external addresses that your peer should advertise. This is essential in Kubernetes where the pod's internal IP differs from the externally accessible address:
