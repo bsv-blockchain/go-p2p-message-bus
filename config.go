@@ -374,7 +374,12 @@ type Config struct {
 	// go-libp2p-pubsub's four writer respawns, which it gets back only after ten
 	// idle minutes, so a peer is reset at most twice until eleven minutes have
 	// passed since its latest reset, and at most 3 times per topic without
-	// reappearing in that topic (a new connection re-arms the topic).
+	// reappearing in that topic (a new connection that is not the watchdog's own
+	// redial re-arms the topic). In a rolling restart the new process usually
+	// dials in, so once the old process is gone the peer is only connected
+	// inbound and gets the stream reset, not close-and-redial. A stream reset can
+	// rarely leave the remote's view of us stale, which this side cannot see; the
+	// remote then recovers on its next new session.
 	// Each round also rebuilds a missing gossipsub writer to a connected managed
 	// peer, with a per-peer backoff, without closing the connection.
 	// Default: false (recovery enabled).

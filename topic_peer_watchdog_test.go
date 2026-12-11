@@ -17,7 +17,7 @@ const (
 	wdMinInterval = 2 * time.Minute
 )
 
-const wdPeer = peer.ID("peer-b")
+const wdPeer = peer.ID("watched-peer")
 
 func newTestWatchdog(assumeShared bool) *topicPeerWatchdog {
 	return newTopicPeerWatchdog(wdGrace, wdMinInterval, assumeShared)
@@ -75,7 +75,7 @@ func TestWatchdogRateLimitsResetsPerPeer(t *testing.T) {
 
 	resetAt := t0.Add(time.Second + wdGrace)
 	assert.True(t, w.observe(resetAt, wdPeer, wdTopic, true, false))
-	w.recordReset(resetAt, wdPeer, []string{wdTopic})
+	w.recordReset(resetAt, wdPeer, []string{wdTopic}, false)
 
 	// Still missing right after the reset: wait out the minimum interval.
 	assert.False(t, w.observe(resetAt.Add(wdGrace+time.Second), wdPeer, wdTopic, true, false))
@@ -121,7 +121,7 @@ func TestWatchdogGivesUpAfterRepeatedResetsWithoutRecovery(t *testing.T) {
 		w.observe(now, wdPeer, wdTopic, true, false)
 		now = now.Add(resetCooldown + wdGrace)
 		assert.True(t, w.observe(now, wdPeer, wdTopic, true, false), "reset %d", i+1)
-		w.recordReset(now, wdPeer, []string{wdTopic})
+		w.recordReset(now, wdPeer, []string{wdTopic}, false)
 	}
 
 	w.observe(now, wdPeer, wdTopic, true, false)
@@ -173,7 +173,7 @@ func TestWatchdogHealthyTopicDoesNotRearmResetsForLeftTopic(t *testing.T) {
 		now = now.Add(wdMinInterval + wdGrace)
 		w.observe(now, wdPeer, "block", true, true)
 		if w.observe(now, wdPeer, wdTopic, true, false) {
-			w.recordReset(now, wdPeer, []string{wdTopic})
+			w.recordReset(now, wdPeer, []string{wdTopic}, false)
 			resets++
 		}
 	}
@@ -195,7 +195,7 @@ func TestWatchdogCapsResetsPerPeerWithinCooldown(t *testing.T) {
 		w.observe(now, wdPeer, wdTopic, true, false)
 		now = now.Add(wdMinInterval + wdGrace)
 		if w.observe(now, wdPeer, wdTopic, true, false) {
-			w.recordReset(now, wdPeer, []string{wdTopic})
+			w.recordReset(now, wdPeer, []string{wdTopic}, false)
 			resets++
 		}
 	}
@@ -219,11 +219,14 @@ func TestWatchdogDisconnectRearmsGivenUpTopic(t *testing.T) {
 		w.observe(now, wdPeer, wdTopic, true, false)
 		now = now.Add(resetCooldown + wdGrace)
 		assert.True(t, w.observe(now, wdPeer, wdTopic, true, false), "reset %d", i+1)
-		w.recordReset(now, wdPeer, []string{wdTopic})
+		w.recordReset(now, wdPeer, []string{wdTopic}, true)
 	}
 
-	// The disconnect caused by our own last reset does not re-arm the topic.
+	// The disconnect caused by our own last reset does not re-arm the topic,
+	// and neither does the redial that follows it.
+	w.observeConns(wdPeer, nil)
 	w.observe(now.Add(time.Second), wdPeer, wdTopic, false, false)
+	w.observeConns(wdPeer, []string{"redial"})
 
 	w.observe(now, wdPeer, wdTopic, true, false)
 	now = now.Add(resetCooldown + wdGrace)
@@ -232,6 +235,7 @@ func TestWatchdogDisconnectRearmsGivenUpTopic(t *testing.T) {
 	// A disconnect ends that session; the next connection is a new one and a
 	// later stale state must be repairable even if the peer was not seen in the
 	// topic in between.
+	w.observeConns(wdPeer, nil)
 	w.observe(now, wdPeer, wdTopic, false, false)
 	now = now.Add(resetCooldown)
 	w.observe(now, wdPeer, wdTopic, true, false)
@@ -253,7 +257,7 @@ func TestWatchdogCooldownRunsFromLatestReset(t *testing.T) {
 			return false
 		}
 
-		w.recordReset(now, wdPeer, []string{wdTopic})
+		w.recordReset(now, wdPeer, []string{wdTopic}, false)
 
 		return true
 	}
@@ -276,7 +280,7 @@ func TestWatchdogNewConnectionRearmsGivenUpTopic(t *testing.T) {
 	w := newTestWatchdog(false)
 	now := time.Unix(1000, 0)
 
-	w.observeConns(now, wdPeer, []string{"conn-1"})
+	w.observeConns(wdPeer, []string{"conn-1"})
 	w.observe(now, wdPeer, wdTopic, true, true)
 
 	// Exhaust the per-topic give-up. Each reset closes the connection and
@@ -285,8 +289,8 @@ func TestWatchdogNewConnectionRearmsGivenUpTopic(t *testing.T) {
 		w.observe(now, wdPeer, wdTopic, true, false)
 		now = now.Add(resetCooldown + wdGrace)
 		require.True(t, w.observe(now, wdPeer, wdTopic, true, false), "reset %d", i+1)
-		w.recordReset(now, wdPeer, []string{wdTopic})
-		w.observeConns(now.Add(time.Second), wdPeer, []string{fmt.Sprintf("redial-%d", i)})
+		w.recordReset(now, wdPeer, []string{wdTopic}, true)
+		w.observeConns(wdPeer, []string{fmt.Sprintf("redial-%d", i)})
 	}
 
 	w.observe(now, wdPeer, wdTopic, true, false)
@@ -295,7 +299,7 @@ func TestWatchdogNewConnectionRearmsGivenUpTopic(t *testing.T) {
 
 	// The peer reconnects between two rounds, so no round ever sees it
 	// disconnected; the new connection alone must re-arm the topic.
-	w.observeConns(now, wdPeer, []string{"conn-2"})
+	w.observeConns(wdPeer, []string{"conn-2"})
 	w.observe(now, wdPeer, wdTopic, true, false)
 	assert.True(t, w.observe(now.Add(wdGrace), wdPeer, wdTopic, true, false), "re-armed by the new connection")
 }
@@ -339,7 +343,7 @@ func TestRecoveryPeersDeduplicatesByID(t *testing.T) {
 	assert.Len(t, got, 2)
 	assert.Equal(t, peer.ID("peer-a"), got[0].ID)
 	assert.ElementsMatch(t, []multiaddr.Multiaddr{a1, a2}, got[0].Addrs)
-	assert.Equal(t, peer.ID("peer-b"), got[1].ID)
+	assert.Equal(t, peer.ID("watched-peer"), got[1].ID)
 }
 
 func TestWriterRepairBackoff(t *testing.T) {
@@ -361,4 +365,58 @@ func TestWriterRepairBackoff(t *testing.T) {
 	// A healthy writer clears the backoff.
 	b.clear(wdPeer)
 	assert.True(t, b.allow(next, wdPeer))
+}
+
+// TestWatchdogOwnRedialDoesNotDependOnMinInterval checks that our own
+// close-and-redial never re-arms the give-up, even when the user sets a
+// minimum interval shorter than a watchdog round, so the redial is first seen
+// after that interval has passed.
+func TestWatchdogOwnRedialDoesNotDependOnMinInterval(t *testing.T) {
+	w := newTopicPeerWatchdog(wdGrace, time.Second, false)
+	now := time.Unix(1000, 0)
+
+	w.observeConns(wdPeer, []string{"conn-0"})
+	w.observe(now, wdPeer, wdTopic, true, true)
+
+	resets := 0
+	for i := 0; i < 2*maxConsecutiveResets; i++ {
+		w.observe(now, wdPeer, wdTopic, true, false)
+		now = now.Add(resetCooldown + wdGrace)
+		if !w.observe(now, wdPeer, wdTopic, true, false) {
+			continue
+		}
+
+		w.recordReset(now, wdPeer, []string{wdTopic}, true)
+		resets++
+		// The redial is first observed one round later, well past the 1s interval.
+		now = now.Add(topicPeerCheckInterval)
+		w.observeConns(wdPeer, []string{fmt.Sprintf("redial-%d", i)})
+	}
+
+	assert.Equal(t, maxConsecutiveResets, resets)
+}
+
+// TestWatchdogReconnectAfterStreamResetRearms checks that a genuine new
+// connection right after a stream-only reset (which opens no connection of
+// ours) counts as a new session and re-arms the give-up.
+func TestWatchdogReconnectAfterStreamResetRearms(t *testing.T) {
+	w := newTestWatchdog(false)
+	now := time.Unix(1000, 0)
+
+	w.observeConns(wdPeer, []string{"conn-1"})
+	w.observe(now, wdPeer, wdTopic, true, true)
+
+	for i := 0; i < maxConsecutiveResets; i++ {
+		w.observe(now, wdPeer, wdTopic, true, false)
+		now = now.Add(resetCooldown + wdGrace)
+		require.True(t, w.observe(now, wdPeer, wdTopic, true, false), "reset %d", i+1)
+		w.recordReset(now, wdPeer, []string{wdTopic}, false)
+	}
+
+	// The remote restarts and dials in one round after our last stream reset,
+	// well within the minimum interval.
+	now = now.Add(topicPeerCheckInterval)
+	w.observeConns(wdPeer, []string{"conn-1", "conn-2"})
+	w.observe(now, wdPeer, wdTopic, true, false)
+	assert.True(t, w.observe(now.Add(wdMinInterval+wdGrace), wdPeer, wdTopic, true, false), "re-armed by the new connection")
 }

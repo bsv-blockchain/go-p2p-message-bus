@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -47,21 +48,12 @@ func startTopicClient(t *testing.T, name string, key crypto.PrivKey, staticPeers
 
 // topicHasPeer reports whether from's view of recoveryTopic includes id.
 func topicHasPeer(from *client, id peer.ID) bool {
-	from.mu.RLock()
-	topic, ok := from.topics[recoveryTopic]
-	from.mu.RUnlock()
+	return slices.Contains(from.TopicPeers(recoveryTopic), id.String())
+}
 
-	if !ok {
-		return false
-	}
-
-	for _, p := range topic.ListPeers() {
-		if p == id {
-			return true
-		}
-	}
-
-	return false
+// peerConns returns from's open connections to id.
+func peerConns(from *client, id peer.ID) []network.Conn {
+	return from.host.Network().ConnsToPeer(id)
 }
 
 // receives reports whether a message published by pub on recoveryTopic shows up
@@ -90,18 +82,6 @@ func receives(t *testing.T, pub *client, ch <-chan Message, wait time.Duration) 
 			return false
 		}
 	}
-}
-
-// connIDs returns the IDs of from's connections to id.
-func connIDs(from *client, id peer.ID) []string {
-	conns := from.host.Network().ConnsToPeer(id)
-	ids := make([]string, 0, len(conns))
-
-	for _, conn := range conns {
-		ids = append(ids, conn.ID())
-	}
-
-	return ids
 }
 
 // waitFor polls cond until it holds or timeout elapses.
@@ -256,7 +236,7 @@ func TestTopicPeerResetRecoversRemoteThatDoesNotManageUs(t *testing.T) {
 
 	healthy := func() bool {
 		return topicHasPeer(a, bID) && topicHasPeer(b, aID) &&
-			a.hasOutboundPubSubStream(bID) && b.hasOutboundPubSubStream(aID)
+			hasOutboundPubSubStream(peerConns(a, bID)) && hasOutboundPubSubStream(peerConns(b, aID))
 	}
 
 	// More resets than pubsub's per-window writer respawn budget (four). Each
@@ -289,17 +269,17 @@ func TestResetPeerStreamsKeepsConnection(t *testing.T) {
 	b, bMsgs := startTopicClient(t, "node-b", keyB, []string{loopbackAddr(t, a)})
 	bID := b.host.ID()
 
-	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && a.hasOutboundPubSubStream(bID) },
+	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && hasOutboundPubSubStream(peerConns(a, bID)) },
 		15*time.Second, 100*time.Millisecond, "node-b should join node-a's topic view")
 
-	before := connIDs(a, bID)
+	before := connIDs(peerConns(a, bID))
 	require.NotEmpty(t, before)
 
-	require.Positive(t, a.resetPeerStreams(bID), "the reset must reset at least one gossipsub stream")
+	require.Positive(t, resetPeerStreams(peerConns(a, bID)), "the reset must reset at least one gossipsub stream")
 
 	require.Eventually(t, func() bool { return topicHasPeer(a, bID) },
 		15*time.Second, 100*time.Millisecond, "node-b should be back in the topic after the reset")
-	require.ElementsMatch(t, before, connIDs(a, bID), "the reset must keep the existing connection")
+	require.ElementsMatch(t, before, connIDs(peerConns(a, bID)), "the reset must keep the existing connection")
 	require.True(t, receives(t, a, bMsgs, 10*time.Second), "messages must flow after the reset")
 }
 
@@ -318,17 +298,17 @@ func TestTopicPeerResetKeepsInboundOnlyConnection(t *testing.T) {
 	b, bMsgs := startTopicClient(t, "node-b", keyB, []string{loopbackAddr(t, a)})
 	bID := b.host.ID()
 
-	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && a.hasOutboundPubSubStream(bID) },
+	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && hasOutboundPubSubStream(peerConns(a, bID)) },
 		15*time.Second, 100*time.Millisecond, "node-b should join node-a's topic view")
-	require.False(t, a.hasOutboundConn(bID), "node-a must only be connected inbound")
+	require.False(t, hasOutboundConn(peerConns(a, bID)), "node-a must only be connected inbound")
 
-	before := connIDs(a, bID)
+	before := connIDs(peerConns(a, bID))
 
 	a.resetPeerSession(peer.AddrInfo{ID: bID}, []string{recoveryTopic})
 
-	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && a.hasOutboundPubSubStream(bID) },
+	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && hasOutboundPubSubStream(peerConns(a, bID)) },
 		15*time.Second, 100*time.Millisecond, "node-b should be back in the topic after the reset")
-	require.ElementsMatch(t, before, connIDs(a, bID), "an inbound-only connection must be kept")
+	require.ElementsMatch(t, before, connIDs(peerConns(a, bID)), "an inbound-only connection must be kept")
 	require.True(t, receives(t, a, bMsgs, 10*time.Second), "messages must flow after the reset")
 }
 
@@ -395,23 +375,23 @@ func TestTopicPeerRecoveryRebuildsExhaustedWriter(t *testing.T) {
 	b, bMsgs := startTopicClient(t, "node-b", keyB, []string{loopbackAddr(t, a)})
 	bID := b.host.ID()
 
-	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && a.hasOutboundPubSubStream(bID) },
+	require.Eventually(t, func() bool { return topicHasPeer(a, bID) && hasOutboundPubSubStream(peerConns(a, bID)) },
 		15*time.Second, 100*time.Millisecond, "node-a should have a writer to node-b")
 
-	before := connIDs(a, bID)
+	before := connIDs(peerConns(a, bID))
 
 	// Exhaust pubsub's writer-respawn budget for node-b.
 	for i := 0; i < 6; i++ {
-		a.resetPeerStreams(bID)
-		_ = waitFor(3*time.Second, func() bool { return a.hasOutboundPubSubStream(bID) })
+		resetPeerStreams(peerConns(a, bID))
+		_ = waitFor(3*time.Second, func() bool { return hasOutboundPubSubStream(peerConns(a, bID)) })
 	}
 
 	// One watchdog round must restore the writer.
 	w := newTopicPeerWatchdog(time.Minute, time.Minute, true)
 	a.checkTopicPeers(w, []peer.AddrInfo{{ID: bID}}, time.Now())
 
-	require.Eventually(t, func() bool { return a.hasOutboundPubSubStream(bID) },
+	require.Eventually(t, func() bool { return hasOutboundPubSubStream(peerConns(a, bID)) },
 		10*time.Second, 100*time.Millisecond, "node-a must have a writer to node-b again")
 	require.True(t, receives(t, a, bMsgs, 15*time.Second), "node-a's messages must reach node-b again")
-	require.ElementsMatch(t, before, connIDs(a, bID), "recovery must keep the existing connection")
+	require.ElementsMatch(t, before, connIDs(peerConns(a, bID)), "recovery must keep the existing connection")
 }

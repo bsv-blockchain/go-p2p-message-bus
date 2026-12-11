@@ -21,13 +21,13 @@ const (
 	// maxConsecutiveResets is how many resets a peer gets over one topic without
 	// reappearing in that topic. A peer that left a topic on purpose is not
 	// reset forever. Seeing it in that topic again, or a new connection (a new
-	// session), re-arms the topic.
+	// session) that is not our own redial, re-arms the topic.
 	maxConsecutiveResets = 3
 
 	// maxResetsPerCooldown caps the resets of one peer until resetCooldown has
 	// passed since its latest reset, and the cap is not cleared when the peer
 	// reappears. A stream reset kills the remote's gossipsub writer to us, and
-	// go-libp2p-pubsub (v0.18.0, backoff.go updateAndGet: MaxBackoffAttempts =
+	// go-libp2p-pubsub (v0.19.0, backoff.go updateAndGet: MaxBackoffAttempts =
 	// 4, TimeToLive = 10m) respawns a dead writer for a still-connected peer
 	// only four times; the count starts over only once more than TimeToLive has
 	// passed since the latest death, not as each death ages out, and the fifth
@@ -95,6 +95,9 @@ type topicPeerWatchdog struct {
 	// conns holds the IDs of the peer's connections at the last observation,
 	// to spot a new session that formed between two rounds.
 	conns map[peer.ID][]string
+	// ownRedial marks a peer whose connection we closed and redial; the next
+	// disconnect and new connection observed for it are ours, not a new session.
+	ownRedial map[peer.ID]bool
 
 	repair *writerRepairBackoff
 }
@@ -111,6 +114,7 @@ func newTopicPeerWatchdog(grace, minResetInterval time.Duration, assumeShared bo
 		consecutiveResets: make(map[peer.ID]map[string]int),
 		cooldownResets:    make(map[peer.ID]int),
 		conns:             make(map[peer.ID][]string),
+		ownRedial:         make(map[peer.ID]bool),
 		repair:            newWriterRepairBackoff(),
 	}
 }
@@ -121,8 +125,11 @@ func newTopicPeerWatchdog(grace, minResetInterval time.Duration, assumeShared bo
 // quick reconnect, or an overlapping restart that keeps another connection), so
 // it re-arms the per-topic give-up and restarts the grace timers. Our own
 // close-and-redial is not a new session for this purpose (otherwise a peer that
-// left a topic on purpose would never be given up on).
-func (w *topicPeerWatchdog) observeConns(now time.Time, id peer.ID, connIDs []string) {
+// left a topic on purpose would never be given up on): it is tracked by the
+// ownRedial flag recordReset sets, not by timing, so it does not depend on
+// TopicPeerRecoveryMinInterval or on how long the redial takes, and a genuine
+// reconnect after a stream-only reset still re-arms.
+func (w *topicPeerWatchdog) observeConns(id peer.ID, connIDs []string) {
 	prev, known := w.conns[id]
 
 	if len(connIDs) == 0 {
@@ -132,12 +139,19 @@ func (w *topicPeerWatchdog) observeConns(now time.Time, id peer.ID, connIDs []st
 
 	w.conns[id] = connIDs
 
-	if !known || w.recentlyReset(now, id, w.minResetInterval) {
+	if !known {
+		// Reconnected after a disconnect, which observe already judged.
+		delete(w.ownRedial, id)
 		return
 	}
 
 	for _, c := range connIDs {
 		if !slices.Contains(prev, c) {
+			if w.ownRedial[id] {
+				delete(w.ownRedial, id)
+				return
+			}
+
 			delete(w.consecutiveResets, id)
 			delete(w.missingSince, id)
 
@@ -169,7 +183,7 @@ func (w *topicPeerWatchdog) observe(now time.Time, id peer.ID, topic string, con
 	if !connected {
 		delete(w.missingSince[id], topic)
 
-		if !w.recentlyReset(now, id, w.minResetInterval) {
+		if !w.ownRedial[id] {
 			delete(w.consecutiveResets, id)
 		}
 
@@ -223,7 +237,12 @@ func (w *topicPeerWatchdog) cooldownFull(now time.Time, id peer.ID) bool {
 // recordReset notes that id's session was reset at now over topics. The grace
 // timers for id restart from scratch, each topic's reset count grows until the
 // peer is seen in that topic again, and the reset counts against the cooldown.
-func (w *topicPeerWatchdog) recordReset(now time.Time, id peer.ID, topics []string) {
+// redialed says the reset closed the connection and redials it.
+func (w *topicPeerWatchdog) recordReset(now time.Time, id peer.ID, topics []string, redialed bool) {
+	if redialed {
+		w.ownRedial[id] = true
+	}
+
 	if !w.recentlyReset(now, id, resetCooldown) {
 		delete(w.cooldownResets, id)
 	}
@@ -456,11 +475,15 @@ func (c *client) subscribedTopicPeers() map[string][]peer.ID {
 // checkManagedPeer runs one round of the watchdog for pi: it repairs a missing
 // writer, records pi's topic membership, and resets pi if the watchdog flags it.
 func (c *client) checkManagedPeer(w *topicPeerWatchdog, pi peer.AddrInfo, topicPeers map[string][]peer.ID, now time.Time) {
-	w.observeConns(now, pi.ID, c.connIDs(pi.ID))
+	conns := c.host.Network().ConnsToPeer(pi.ID)
+	w.observeConns(pi.ID, connIDs(conns))
 
+	// A peer reachable only over a relayed connection is Limited, not
+	// Connected. pubsub never opens a session over a limited connection, so
+	// there is nothing to recover and it is treated as disconnected.
 	connected := c.host.Network().Connectedness(pi.ID) == network.Connected
 	if connected {
-		c.maybeRepairWriter(w, pi.ID, now)
+		c.maybeRepairWriter(w, pi.ID, conns, now)
 	}
 
 	var missing []string
@@ -476,14 +499,35 @@ func (c *client) checkManagedPeer(w *topicPeerWatchdog, pi peer.AddrInfo, topicP
 	}
 
 	slices.Sort(missing)
-	w.recordReset(now, pi.ID, missing)
-	c.resetPeerSession(pi, missing)
+
+	kind := c.resetPeerSession(pi, missing)
+	if kind == resetNone {
+		// Nothing was reset, so spend no budget and report nothing; restart
+		// the grace timers so the next attempt is a grace period away.
+		delete(w.missingSince, pi.ID)
+		return
+	}
+
+	w.recordReset(now, pi.ID, missing, kind == resetRedialed)
+	c.notifyTopicPeerReset(pi.ID, missing)
 }
+
+// resetKind says what resetPeerSession did.
+type resetKind int
+
+const (
+	resetNone     resetKind = iota // nothing to reset, or the close failed
+	resetStreams                   // gossipsub streams reset, connection kept
+	resetRedialed                  // connection closed and being redialed
+)
 
 // resetPeerSession rebuilds the gossipsub session with pi. The reset is
 // per-peer, not per-topic: it briefly interrupts every topic shared with the
 // peer, including healthy ones, until both sides have re-announced their
 // subscriptions and re-grafted.
+//
+// It reports what it did; resetNone means nothing changed, so the caller
+// neither counts the reset nor reports it.
 //
 // For a peer we dialed that does not relay for us, it closes the connection
 // and redials. Both sides then drop the peer and handshake from scratch, and
@@ -502,25 +546,44 @@ func (c *client) checkManagedPeer(w *topicPeerWatchdog, pi peer.AddrInfo, topicP
 // remote's budget, and our own side is repaired by maybeRepairWriter, but a
 // remote that has already exhausted its budget for us can only recover itself
 // (or on a new connection).
-func (c *client) resetPeerSession(pi peer.AddrInfo, topics []string) {
+//
+// The stream-only path is the common one for the rolling restart this
+// watchdog exists for: the new process dials in, so once the old process (our
+// outbound connection) is gone we hold only inbound connections to the peer.
+// It also cannot fully rule out the upstream race on the remote; see
+// resetPeerStreams.
+func (c *client) resetPeerSession(pi peer.AddrInfo, topics []string) resetKind {
 	name := c.peerTracker.getName(pi.ID)
+	conns := c.host.Network().ConnsToPeer(pi.ID)
+
+	var how string
 
 	switch {
 	case c.relayInUse(pi.ID):
-		c.logger.Warnf("Managed peer %s [%s] connected but missing from topics %v; it relays for us, resetting its gossipsub streams",
-			pi.ID.String(), name, topics)
-		c.logger.Debugf("Reset %d gossipsub stream(s) to peer %s", c.resetPeerStreams(pi.ID), pi.ID.String())
-	case !c.hasOutboundConn(pi.ID):
-		c.logger.Warnf("Managed peer %s [%s] connected but missing from topics %v; it is only connected inbound, resetting its gossipsub streams",
-			pi.ID.String(), name, topics)
-		c.logger.Debugf("Reset %d gossipsub stream(s) to peer %s", c.resetPeerStreams(pi.ID), pi.ID.String())
+		how = "it relays for us, resetting its gossipsub streams"
+	case !hasOutboundConn(conns):
+		how = "it is only connected inbound, resetting its gossipsub streams"
 	default:
 		c.logger.Warnf("Managed peer %s [%s] connected but missing from topics %v; closing the connection to rebuild its gossipsub session",
 			pi.ID.String(), name, topics)
-		c.closePeerSession(pi)
+
+		if !c.closePeerSession(pi) {
+			return resetNone
+		}
+
+		return resetRedialed
 	}
 
-	c.notifyTopicPeerReset(pi.ID, topics)
+	c.logger.Warnf("Managed peer %s [%s] connected but missing from topics %v; %s", pi.ID.String(), name, topics, how)
+
+	n := resetPeerStreams(conns)
+	c.logger.Debugf("Reset %d gossipsub stream(s) to peer %s", n, pi.ID.String())
+
+	if n == 0 {
+		return resetNone
+	}
+
+	return resetStreams
 }
 
 // notifyTopicPeerReset calls OnTopicPeerReset, if set, and recovers a panic in
@@ -540,9 +603,9 @@ func (c *client) notifyTopicPeerReset(id peer.ID, topics []string) {
 	cb(id.String(), topics)
 }
 
-// hasOutboundConn reports whether we have a connection to id that we dialed.
-func (c *client) hasOutboundConn(id peer.ID) bool {
-	for _, conn := range c.host.Network().ConnsToPeer(id) {
+// hasOutboundConn reports whether one of conns is a connection we dialed.
+func hasOutboundConn(conns []network.Conn) bool {
+	for _, conn := range conns {
 		if conn.Stat().Direction == network.DirOutbound {
 			return true
 		}
@@ -551,9 +614,8 @@ func (c *client) hasOutboundConn(id peer.ID) bool {
 	return false
 }
 
-// connIDs returns the IDs of our open connections to id.
-func (c *client) connIDs(id peer.ID) []string {
-	conns := c.host.Network().ConnsToPeer(id)
+// connIDs returns the IDs of conns.
+func connIDs(conns []network.Conn) []string {
 	ids := make([]string, 0, len(conns))
 
 	for _, conn := range conns {
@@ -563,16 +625,32 @@ func (c *client) connIDs(id peer.ID) []string {
 	return ids
 }
 
-// resetPeerStreams resets every gossipsub stream to id and leaves the
-// connection open. It returns how many streams it reset.
-func (c *client) resetPeerStreams(id peer.ID) int {
+// resetPeerStreams resets every gossipsub stream on conns and leaves the
+// connections open. It returns how many streams it reset.
+//
+// In go-libp2p-pubsub (v0.19.0) a writer's death clears that side's view of the
+// peer's topics (handleDeadPeers calls clearPeerFromTopicsState) and respawns
+// the writer, whose hello re-announces the side's own topics. So both writers
+// must die, and each side must handle its own writer's death before the other
+// side's new hello arrives. Resetting one writer at a time cannot work: the
+// second death always wipes the view the first one rebuilt. Both are reset
+// here, the remote's writer (our inbound streams) first, so the remote learns
+// of its writer's death before our new writer can be negotiated. Our side
+// handles its own death locally, a round trip before the remote's hello can
+// arrive. The remote can still, rarely, process our hello before its own
+// writer's death (pubsub reads the two from independent queues) and keep a
+// stale view of us that this side cannot see. Only the upstream fix closes
+// that; until then such a remote recovers on its next new session.
+func resetPeerStreams(conns []network.Conn) int {
 	reset := 0
 
-	for _, conn := range c.host.Network().ConnsToPeer(id) {
-		for _, s := range conn.GetStreams() {
-			if isPubSubProtocol(s.Protocol()) {
-				_ = s.Reset()
-				reset++
+	for _, dir := range []network.Direction{network.DirInbound, network.DirOutbound} {
+		for _, conn := range conns {
+			for _, s := range conn.GetStreams() {
+				if s.Stat().Direction == dir && isPubSubProtocol(s.Protocol()) {
+					_ = s.Reset()
+					reset++
+				}
 			}
 		}
 	}
@@ -580,11 +658,13 @@ func (c *client) resetPeerStreams(id peer.ID) int {
 	return reset
 }
 
-// closePeerSession closes every connection to pi and dials it again. The
-// redial is tracked in c.background so Close waits for it.
-func (c *client) closePeerSession(pi peer.AddrInfo) {
+// closePeerSession closes every connection to pi and dials it again, and
+// reports whether the close succeeded. The redial is tracked in c.background
+// so Close waits for it.
+func (c *client) closePeerSession(pi peer.AddrInfo) bool {
 	if err := c.host.Network().ClosePeer(pi.ID); err != nil {
 		c.logger.Warnf("Failed to close connection to peer %s: %v", pi.ID.String(), err)
+		return false
 	}
 
 	c.background.Add(1)
@@ -602,9 +682,14 @@ func (c *client) closePeerSession(pi peer.AddrInfo) {
 			c.logger.Debugf("Redial of peer %s after session reset failed (the managed-peer reconnect loop retries): %v", pi.ID.String(), err)
 		}
 	}()
+
+	return true
 }
 
-// relayInUse reports whether id currently carries relay traffic for us.
+// relayInUse reports whether id currently carries relay traffic for us. Only
+// the client side is checked: this host never runs the circuit relay service
+// (createHost does not pass libp2p.EnableRelayService and Config exposes no
+// libp2p options), so no peer can hold a reservation on us.
 func (c *client) relayInUse(id peer.ID) bool {
 	conns := c.host.Network().Conns()
 	connAddrs := make([]multiaddr.Multiaddr, 0, len(conns))
@@ -644,10 +729,10 @@ func isPubSubProtocol(proto protocol.ID) bool {
 	return slices.Contains(pubsub.GossipSubDefaultProtocols, proto)
 }
 
-// hasOutboundPubSubStream reports whether we have a gossipsub writer stream open
-// to id, i.e. pubsub still holds an outbound queue for the peer.
-func (c *client) hasOutboundPubSubStream(id peer.ID) bool {
-	for _, conn := range c.host.Network().ConnsToPeer(id) {
+// hasOutboundPubSubStream reports whether conns carry a gossipsub writer stream
+// of ours, i.e. pubsub still holds an outbound queue for the peer.
+func hasOutboundPubSubStream(conns []network.Conn) bool {
+	for _, conn := range conns {
 		for _, s := range conn.GetStreams() {
 			if s.Stat().Direction == network.DirOutbound && isPubSubProtocol(s.Protocol()) {
 				return true
@@ -661,8 +746,8 @@ func (c *client) hasOutboundPubSubStream(id peer.ID) bool {
 // maybeRepairWriter rebuilds a missing writer to id, unless we reset the peer
 // a moment ago (pubsub is still respawning the writer) or the per-peer backoff
 // says to wait.
-func (c *client) maybeRepairWriter(w *topicPeerWatchdog, id peer.ID, now time.Time) {
-	if c.hasOutboundPubSubStream(id) {
+func (c *client) maybeRepairWriter(w *topicPeerWatchdog, id peer.ID, conns []network.Conn, now time.Time) {
+	if hasOutboundPubSubStream(conns) {
 		w.repair.clear(id)
 		return
 	}
@@ -702,14 +787,19 @@ func (c *client) peerProtocolsEmitter() event.Emitter {
 // and never recreates it while the connection stays up, so stream resets can
 // leave a connected peer that never hears from us.
 //
-// This relies on go-libp2p-pubsub internals (v0.18.0, peer_notify.go and
+// This relies on go-libp2p-pubsub internals (v0.19.0, peer_notify.go and
 // pubsub.go): watchForNewPeers subscribes to EvtPeerProtocolsUpdated and calls
 // notifyNewPeer when Added contains a supported protocol, and
 // handlePendingPeers then opens a new writer for a connected peer that is not
 // in p.peers (it does nothing for one that is). A pubsub upgrade that changes
 // that path would silently disable this repair. The event is emitted on the
 // host-wide bus, so other subscribers (kad-dht, for one) also see a protocols
-// update that adds nothing new.
+// update that adds nothing new. Accepted risk: the basic event bus Emit blocks
+// until every subscriber's channel takes the event, so a stalled subscriber
+// stalls this watchdog round too. The emit is rare (only for a peer with no
+// writer, behind a per-peer backoff), and every well-behaved subscriber drains
+// its channel. TestPubSubVersionPinned fails when the pubsub version moves, so
+// this path is re-checked on every upgrade.
 func (c *client) repairWriter(id peer.ID) bool {
 	protos, err := c.host.Peerstore().GetProtocols(id)
 	if err != nil {
