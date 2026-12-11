@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
@@ -441,4 +443,32 @@ func TestWatchdogNoopResetSpendsNoBudgetButGivesUp(t *testing.T) {
 
 	w.observe(now, wdPeer, wdTopic, true, false)
 	assert.False(t, w.observe(now.Add(time.Hour), wdPeer, wdTopic, true, false), "given up")
+}
+
+// TestStoreRelayAddrsFeedsRelayInUse checks that the reservations the watchdog
+// receives from EvtAutoRelayAddrsUpdated are what keeps a relay peer off the
+// close-and-redial path, and that an update replaces the previous set.
+func TestStoreRelayAddrsFeedsRelayInUse(t *testing.T) {
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+
+	relayKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	relayID, err := peer.IDFromPrivateKey(relayKey)
+	require.NoError(t, err)
+
+	circuit := multiaddr.StringCast("/ip4/10.0.0.2/tcp/9905/p2p/" + relayID.String() + "/p2p-circuit")
+	c := &client{host: h}
+
+	assert.False(t, c.relayInUse(relayID), "no reservations yet")
+
+	c.storeRelayAddrs(event.EvtAutoRelayAddrsUpdated{RelayAddrs: []multiaddr.Multiaddr{circuit}})
+	assert.True(t, c.relayInUse(relayID), "we hold a reservation on it")
+
+	c.storeRelayAddrs("not a relay event")
+	assert.True(t, c.relayInUse(relayID), "other events are ignored")
+
+	c.storeRelayAddrs(event.EvtAutoRelayAddrsUpdated{})
+	assert.False(t, c.relayInUse(relayID), "the reservation is gone")
 }
