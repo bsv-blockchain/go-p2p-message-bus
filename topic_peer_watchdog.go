@@ -260,6 +260,22 @@ func (w *topicPeerWatchdog) recordReset(now time.Time, id peer.ID, topics []stri
 	}
 }
 
+// recordNoop notes an attempt over topics that reset nothing (no gossipsub
+// streams, or the close failed). It spends no cooldown budget, but it counts
+// towards the per-topic give-up and restarts the grace timers, so a peer that
+// can never be reset is retried a grace period apart and then given up on.
+func (w *topicPeerWatchdog) recordNoop(id peer.ID, topics []string) {
+	delete(w.missingSince, id)
+
+	if w.consecutiveResets[id] == nil {
+		w.consecutiveResets[id] = make(map[string]int)
+	}
+
+	for _, topic := range topics {
+		w.consecutiveResets[id][topic]++
+	}
+}
+
 // writerRepairBackoff spaces out writer repairs for a peer whose writer stays
 // missing, so a repair that cannot succeed (the remote refuses new streams, for
 // example) does not retry every round for the life of the connection.
@@ -502,9 +518,7 @@ func (c *client) checkManagedPeer(w *topicPeerWatchdog, pi peer.AddrInfo, topicP
 
 	kind := c.resetPeerSession(pi, missing)
 	if kind == resetNone {
-		// Nothing was reset, so spend no budget and report nothing; restart
-		// the grace timers so the next attempt is a grace period away.
-		delete(w.missingSince, pi.ID)
+		w.recordNoop(pi.ID, missing)
 		return
 	}
 
@@ -634,13 +648,12 @@ func connIDs(conns []network.Conn) []string {
 // must die, and each side must handle its own writer's death before the other
 // side's new hello arrives. Resetting one writer at a time cannot work: the
 // second death always wipes the view the first one rebuilt. Both are reset
-// here, the remote's writer (our inbound streams) first, so the remote learns
-// of its writer's death before our new writer can be negotiated. Our side
-// handles its own death locally, a round trip before the remote's hello can
-// arrive. The remote can still, rarely, process our hello before its own
-// writer's death (pubsub reads the two from independent queues) and keep a
-// stale view of us that this side cannot see. Only the upstream fix closes
-// that; until then such a remote recovers on its next new session.
+// here together, the remote's writer (our inbound streams) first. Our side
+// handles its own writer's death locally, before the remote's new hello can
+// arrive. The remote can still process our new hello before its own writer's
+// death (pubsub reads the two from independent queues) and keep a stale view
+// of us that this side cannot see. Only the upstream fix closes that; until
+// then such a remote recovers on its next new session.
 func resetPeerStreams(conns []network.Conn) int {
 	reset := 0
 

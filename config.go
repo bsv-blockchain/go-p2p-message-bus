@@ -378,8 +378,9 @@ type Config struct {
 	// redial re-arms the topic). In a rolling restart the new process usually
 	// dials in, so once the old process is gone the peer is only connected
 	// inbound and gets the stream reset, not close-and-redial. A stream reset can
-	// rarely leave the remote's view of us stale, which this side cannot see; the
-	// remote then recovers on its next new session.
+	// leave the remote's view of us stale if the remote handles our new hello
+	// before its own writer's death; this side cannot see that, and the remote
+	// recovers on its next new session.
 	// Each round also rebuilds a missing gossipsub writer to a connected managed
 	// peer, with a per-peer backoff, without closing the connection.
 	// Default: false (recovery enabled).

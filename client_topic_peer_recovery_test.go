@@ -152,8 +152,13 @@ func TestTopicPeerRecoversAfterOverlappingRestarts(t *testing.T) {
 	require.Eventually(t, func() bool { return topicHasPeer(a, bID) },
 		90*time.Second, 250*time.Millisecond,
 		"after overlapping restarts node-a must see node-b in the topic again")
-	require.True(t, receives(t, a, bMsgs, 30*time.Second),
-		"after overlapping restarts node-a's messages must reach node-b again")
+	// The view can pass the check above just before the last old process's
+	// teardown clears it again; the watchdog then needs a grace period plus a
+	// round to recover, so allow more than that here.
+	require.True(t, receives(t, a, bMsgs, 90*time.Second),
+		"after overlapping restarts node-a's messages must reach node-b again (a has writer: %v, b has writer: %v, b sees a: %v, a sees b: %v)",
+		hasOutboundPubSubStream(peerConns(a, bID)), hasOutboundPubSubStream(peerConns(b, a.host.ID())),
+		topicHasPeer(b, a.host.ID()), topicHasPeer(a, bID))
 }
 
 // TestTopicPeerRecoveryIgnoresPublishOnlyTopics checks that the watchdog only
@@ -321,7 +326,7 @@ func TestTopicPeerResetCallbackPanicIsRecovered(t *testing.T) {
 		logger: logs,
 	}
 
-	require.NotPanics(t, func() { c.notifyTopicPeerReset(peer.ID("peer-b"), []string{recoveryTopic}) })
+	require.NotPanics(t, func() { c.notifyTopicPeerReset(wdPeer, []string{recoveryTopic}) })
 	require.Contains(t, logs.String(), "OnTopicPeerReset panicked")
 }
 
@@ -350,7 +355,7 @@ func TestCloseDoesNotWaitForeverOnBlockedWatchdog(t *testing.T) {
 	c.background.Add(1)
 	go func() {
 		defer c.background.Done()
-		c.notifyTopicPeerReset(peer.ID("peer-b"), []string{recoveryTopic})
+		c.notifyTopicPeerReset(wdPeer, []string{recoveryTopic})
 	}()
 
 	require.NoError(t, cl.Close())

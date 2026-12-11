@@ -337,13 +337,13 @@ func TestRecoveryPeersDeduplicatesByID(t *testing.T) {
 	a3 := multiaddr.StringCast("/ip4/10.0.0.9/tcp/9905")
 
 	bootstrap := []peer.AddrInfo{{ID: "peer-a", Addrs: []multiaddr.Multiaddr{a1}}, {ID: "peer-a", Addrs: []multiaddr.Multiaddr{a2}}}
-	static := []peer.AddrInfo{{ID: "peer-a", Addrs: []multiaddr.Multiaddr{a1}}, {ID: "peer-b", Addrs: []multiaddr.Multiaddr{a3}}}
+	static := []peer.AddrInfo{{ID: "peer-a", Addrs: []multiaddr.Multiaddr{a1}}, {ID: "peer-c", Addrs: []multiaddr.Multiaddr{a3}}}
 
 	got := recoveryPeers(Config{BootstrapPeers: []string{"x"}}, bootstrap, static)
 	assert.Len(t, got, 2)
 	assert.Equal(t, peer.ID("peer-a"), got[0].ID)
 	assert.ElementsMatch(t, []multiaddr.Multiaddr{a1, a2}, got[0].Addrs)
-	assert.Equal(t, peer.ID("watched-peer"), got[1].ID)
+	assert.Equal(t, peer.ID("peer-c"), got[1].ID)
 }
 
 func TestWriterRepairBackoff(t *testing.T) {
@@ -419,4 +419,26 @@ func TestWatchdogReconnectAfterStreamResetRearms(t *testing.T) {
 	w.observeConns(wdPeer, []string{"conn-1", "conn-2"})
 	w.observe(now, wdPeer, wdTopic, true, false)
 	assert.True(t, w.observe(now.Add(wdMinInterval+wdGrace), wdPeer, wdTopic, true, false), "re-armed by the new connection")
+}
+
+// TestWatchdogNoopResetSpendsNoBudgetButGivesUp checks that attempts that
+// reset nothing are retried a grace period apart, without the minimum
+// interval or the cooldown, and are given up on like real resets.
+func TestWatchdogNoopResetSpendsNoBudgetButGivesUp(t *testing.T) {
+	w := newTestWatchdog(false)
+	now := time.Unix(1000, 0)
+
+	w.observe(now, wdPeer, wdTopic, true, true)
+
+	for i := 0; i < maxConsecutiveResets; i++ {
+		w.observe(now, wdPeer, wdTopic, true, false)
+		now = now.Add(wdGrace)
+		require.True(t, w.observe(now, wdPeer, wdTopic, true, false), "attempt %d", i+1)
+		w.recordNoop(wdPeer, []string{wdTopic})
+	}
+
+	assert.Zero(t, w.cooldownResets[wdPeer], "no-ops spend no cooldown budget")
+
+	w.observe(now, wdPeer, wdTopic, true, false)
+	assert.False(t, w.observe(now.Add(time.Hour), wdPeer, wdTopic, true, false), "given up")
 }
