@@ -184,7 +184,7 @@ go get -u github.com/bsv-blockchain/go-p2p-message-bus
 replace github.com/libp2p/go-libp2p-pubsub => github.com/bsv-blockchain/go-libp2p-pubsub v0.0.0-20261116215801-19a1e16454d6
 ```
 
-Check with `go list -m github.com/libp2p/go-libp2p-pubsub`, which should show the replacement. The replace will be removed once the fix is released upstream.
+Check with `go list -m github.com/libp2p/go-libp2p-pubsub`, which should show the replacement. Without it, `NewClient` logs a warning at startup. The replace will be removed once the fix is released upstream.
 
 <br/>
 

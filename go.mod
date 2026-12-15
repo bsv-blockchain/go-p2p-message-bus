@@ -134,5 +134,5 @@ replace google.golang.org/grpc v1.78.0 => google.golang.org/grpc v1.79.3
 // connection to it closes (fixed-identity rolling restarts). Merged in
 // https://github.com/bsv-blockchain/go-libp2p-pubsub/pull/1, on top of upstream
 // libp2p/go-libp2p-pubsub#738. Consumers must add the same replace (it does not
-// propagate); drop it once upstream releases the fix.
+// propagate; NewClient logs a warning without it); drop it once upstream releases the fix.
 replace github.com/libp2p/go-libp2p-pubsub => github.com/bsv-blockchain/go-libp2p-pubsub v0.0.0-20261116215801-19a1e16454d6

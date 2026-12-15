@@ -194,6 +194,7 @@ func NewClient(config Config) (Client, error) {
 
 	// Use provided logger or default
 	clientLogger := getLogger(config.Logger)
+	warnIfPubsubUnpatched(clientLogger)
 
 	streamTimeout := peerAddressExchangeSettings(config, clientLogger)
 	ctx, cancel := context.WithCancel(context.Background())
