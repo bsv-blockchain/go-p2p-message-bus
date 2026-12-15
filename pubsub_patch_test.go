@@ -1,7 +1,9 @@
 package p2p
 
 import (
+	"os"
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,4 +28,24 @@ func TestPubsubPatchedInThisBuild(t *testing.T) {
 	info, ok := debug.ReadBuildInfo()
 	require.True(t, ok)
 	assert.True(t, pubsubPatched(info))
+}
+
+// The README tells applications to copy the replace; it must show the same
+// version as go.mod, or they pin an older fork and the warning, which checks
+// only the module path, stays silent.
+func TestReadmeReplaceMatchesGoMod(t *testing.T) {
+	goMod, err := os.ReadFile("go.mod")
+	require.NoError(t, err)
+	readme, err := os.ReadFile("README.md")
+	require.NoError(t, err)
+
+	var replace string
+	for _, line := range strings.Split(string(goMod), "\n") {
+		if strings.HasPrefix(line, "replace "+pubsubModule+" ") {
+			replace = strings.TrimSpace(line)
+		}
+	}
+
+	require.NotEmpty(t, replace, "go.mod must replace %s", pubsubModule)
+	assert.Contains(t, string(readme), replace, "README.md must show go.mod's pubsub replace")
 }
