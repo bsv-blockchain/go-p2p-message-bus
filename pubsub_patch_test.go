@@ -1,7 +1,9 @@
 package p2p
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -22,12 +24,19 @@ func TestPubsubPatched(t *testing.T) {
 	assert.True(t, pubsubPatched(&debug.BuildInfo{Deps: []*debug.Module{patched}}))
 }
 
-// This module's own test binary must build against the fork; if the replace is
+// This module's own build must resolve pubsub to the fork; if the replace is
 // dropped or renamed, the warning would fire for every consumer.
+//
+// The module graph is read with `go list` rather than debug.ReadBuildInfo:
+// test binaries built by Go 1.26 carry no dependency list, so the build info
+// is empty there and could not tell a patched build from a stock one.
 func TestPubsubPatchedInThisBuild(t *testing.T) {
-	info, ok := debug.ReadBuildInfo()
-	require.True(t, ok)
-	assert.True(t, pubsubPatched(info))
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-m", "-json", pubsubModule).Output()
+	require.NoError(t, err)
+
+	var mod debug.Module
+	require.NoError(t, json.Unmarshal(out, &mod))
+	assert.True(t, pubsubPatched(&debug.BuildInfo{Deps: []*debug.Module{&mod}}))
 }
 
 // The README tells applications to copy the replace; it must show the same
