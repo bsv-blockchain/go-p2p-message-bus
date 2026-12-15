@@ -487,6 +487,14 @@ func (c *Client) PeerAddrs(peerID string) []string
 
 Returns the remote multiaddrs of the open connections to one peer, the same strings `GetPeers` reports as `Addrs`, or `nil` if there are none or `peerID` does not decode. It reads only the connection table, so its cost is proportional to that peer's connections rather than to the tracked authors, and it also covers connected peers that have never authored a message. Use it instead of scanning `GetPeers` when checking one peer at a time; `len(c.PeerAddrs(id)) > 0` tells whether the peer is connected.
 
+**TopicPeers**
+
+```go
+func (c *Client) TopicPeers(topic string) []string
+```
+
+Returns the IDs of the peers GossipSub currently has in `topic`, or `nil` if this client has not joined it. Use it to alert when a known peer is connected (see `PeerAddrs`) but missing from a topic. It is not part of `Client`, so reach it through the `TopicPeerLister` interface: `client.(p2p.TopicPeerLister).TopicPeers(topic)`.
+
 **BlockAddr / BlockSubnet / BlockPeer**
 
 ```go
