@@ -178,6 +178,14 @@ func main() {
 go get -u github.com/bsv-blockchain/go-p2p-message-bus
 ```
 
+**Patched go-libp2p-pubsub.** This module replaces `github.com/libp2p/go-libp2p-pubsub` with a fork that fixes peers dropping out of every topic, while still connected, after a node with a fixed identity is restarted while its old process is still up (a default Kubernetes rolling update). Go applies `replace` directives only in the main module, so applications using this library must add the same line to their own `go.mod` (copy it from this repository's `go.mod`):
+
+```
+replace github.com/libp2p/go-libp2p-pubsub => github.com/bsv-blockchain/go-libp2p-pubsub v0.0.0-20261116215801-19a1e16454d6
+```
+
+Check with `go list -m github.com/libp2p/go-libp2p-pubsub`, which should show the replacement. Without it, `NewClient` logs a warning at startup. The replace will be removed once the fix is released upstream.
+
 <br/>
 
 ## 📚 Documentation
@@ -478,6 +486,14 @@ func (c *Client) PeerAddrs(peerID string) []string
 ```
 
 Returns the remote multiaddrs of the open connections to one peer, the same strings `GetPeers` reports as `Addrs`, or `nil` if there are none or `peerID` does not decode. It reads only the connection table, so its cost is proportional to that peer's connections rather than to the tracked authors, and it also covers connected peers that have never authored a message. Use it instead of scanning `GetPeers` when checking one peer at a time; `len(c.PeerAddrs(id)) > 0` tells whether the peer is connected.
+
+**TopicPeers**
+
+```go
+func (c *Client) TopicPeers(topic string) []string
+```
+
+Returns the IDs of the peers GossipSub currently has in `topic`, or `nil` if this client has not joined it. Use it to alert when a known peer is connected (see `PeerAddrs`) but missing from a topic. It is not part of `Client`, so reach it through the `TopicPeerLister` interface: `client.(p2p.TopicPeerLister).TopicPeers(topic)`.
 
 **BlockAddr / BlockSubnet / BlockPeer**
 

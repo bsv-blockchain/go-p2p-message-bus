@@ -194,6 +194,7 @@ func NewClient(config Config) (Client, error) {
 
 	// Use provided logger or default
 	clientLogger := getLogger(config.Logger)
+	warnIfPubsubUnpatched(clientLogger)
 
 	streamTimeout := peerAddressExchangeSettings(config, clientLogger)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -847,6 +848,27 @@ func (c *client) GetPeers() []PeerInfo {
 	}
 
 	return peers
+}
+
+// TopicPeers returns the IDs of the peers gossipsub currently has in topic, or
+// nil if this client has not joined it.
+func (c *client) TopicPeers(topic string) []string {
+	c.mu.RLock()
+	t, ok := c.topics[topic]
+	c.mu.RUnlock()
+
+	if !ok {
+		return nil
+	}
+
+	ids := t.ListPeers()
+	out := make([]string, 0, len(ids))
+
+	for _, id := range ids {
+		out = append(out, id.String())
+	}
+
+	return out
 }
 
 // PeerAddrs returns the remote multiaddrs of the open connections to peerID;
