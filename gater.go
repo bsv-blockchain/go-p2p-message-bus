@@ -30,6 +30,8 @@ type PeerDisconnector interface {
 var _ PeerDisconnector = (*client)(nil)
 
 // ErrClientClosed is returned by PeerDisconnector.DisconnectPeer after Close.
+// Publish also returns it, wrapped, when it would have to join a new topic
+// after Close.
 var ErrClientClosed = errors.New("client is closed")
 
 // DisconnectPeer closes every connection to peerID. See PeerDisconnector.
