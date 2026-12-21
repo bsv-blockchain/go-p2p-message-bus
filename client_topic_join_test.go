@@ -16,7 +16,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,6 +30,7 @@ const (
 // release is called, and every later Join caller passes straight through.
 type parkingFilter struct {
 	parked      atomic.Bool
+	reject      atomic.Bool
 	releaseOnce sync.Once
 	entered     chan struct{}
 	gate        chan struct{}
@@ -46,7 +46,7 @@ func (f *parkingFilter) CanSubscribe(string) bool {
 		<-f.gate
 	}
 
-	return true
+	return !f.reject.Load()
 }
 
 func (f *parkingFilter) FilterIncomingSubscriptions(_ peer.ID, subs []*pb.RPC_SubOpts) ([]*pb.RPC_SubOpts, error) {
@@ -325,12 +325,11 @@ func requireClosed(t *testing.T, ch <-chan Message, what string) {
 func (h *joinHarness) requireTopicFree() {
 	h.t.Helper()
 
-	assert.False(h.t, h.hasTopic(), "client must not keep a topic after Close")
+	require.False(h.t, h.hasTopic(), "client must not keep a topic after Close")
 
 	topic, err := h.pubsub.Join(h.topic)
-	if assert.NoError(h.t, err, "the topic must not be left joined on the pubsub") {
-		assert.NoError(h.t, topic.Close())
-	}
+	require.NoError(h.t, err, "the topic must not be left joined on the pubsub")
+	require.NoError(h.t, topic.Close())
 }
 
 // TestTopicJoinRace holds the first Join of a new topic open and starts a
@@ -377,8 +376,10 @@ func TestTopicJoinRace(t *testing.T) {
 	}
 }
 
-// TestTopicJoinCloseDuringPublish closes the client while a Publish is parked
-// in Join. The Publish must fail with ErrClientClosed and leave no topic behind.
+// TestTopicJoinCloseDuringPublish covers a Join that succeeds after Close: the
+// stand-in outlives the client, so the parked Join is not cancelled. The Publish
+// must fail with ErrClientClosed and leave no topic behind. On the client's own
+// pubsub, Close can cancel the Join instead, and Publish then returns that error.
 func TestTopicJoinCloseDuringPublish(t *testing.T) {
 	h := newJoinHarness(t, "join-close-publish")
 
@@ -408,6 +409,52 @@ func TestTopicJoinCloseDuringSubscribe(t *testing.T) {
 
 	requireClosed(t, ch, "Subscribe parked in Join when the client closed")
 	h.requireTopicFree()
+}
+
+// TestPublishToJoinedTopicDuringJoin parks the Join of one topic and checks
+// that publishing to an already joined topic does not wait behind it.
+func TestPublishToJoinedTopicDuringJoin(t *testing.T) {
+	h := newJoinHarness(t, "joined-topic")
+
+	// Let the first Join through, then arm the filter again.
+	h.filter.parked.Store(true)
+	require.NoError(t, h.c.Publish(context.Background(), h.topic, []byte("first")))
+	h.filter.parked.Store(false)
+
+	other := *h
+	other.topic = "parked-topic"
+
+	parked := other.publish()
+	h.awaitParked()
+
+	// The bound in wait is only a failure limit.
+	joined := h.publish()
+	joined.wait()
+	require.NoError(t, joined.err)
+
+	h.filter.release()
+	parked.wait()
+	require.NoError(t, parked.err)
+}
+
+// TestFailedJoinIsNotStored checks that a rejected Join stores no topic and
+// that a later Publish to the same topic can still join it.
+func TestFailedJoinIsNotStored(t *testing.T) {
+	h := newJoinHarness(t, "rejected-topic")
+	h.filter.release()
+	h.filter.reject.Store(true)
+
+	// joinedTopic is called directly so a stored nil topic fails the test
+	// here instead of panicking in Publish.
+	topic, err := h.c.joinedTopic(h.topic)
+	require.Error(t, err)
+	require.Nil(t, topic)
+	require.False(t, h.hasTopic(), "a failed Join must not be stored")
+	require.Error(t, h.c.Publish(context.Background(), h.topic, []byte("rejected")))
+
+	h.filter.reject.Store(false)
+	require.NoError(t, h.c.Publish(context.Background(), h.topic, []byte("accepted")))
+	require.True(t, h.hasTopic())
 }
 
 // TestPublishNewTopicAfterClose publishes to a topic the client never joined,
