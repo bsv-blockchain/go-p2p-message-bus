@@ -20,7 +20,9 @@ type Client interface {
 	// after Close returns an already-closed channel.
 	Subscribe(topic string) <-chan Message
 
-	// Publish publishes a message to the specified topic.
+	// Publish publishes a message to the specified topic. After Close, a
+	// Publish to a topic the client has not joined returns an error wrapping
+	// ErrClientClosed.
 	Publish(ctx context.Context, topic string, data []byte) error
 
 	// GetPeers returns the peers that authored a message on a joined topic and
