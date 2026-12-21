@@ -132,6 +132,12 @@ type client struct {
 	topics map[string]*pubsub.Topic
 	subs   map[string]*pubsub.Subscription
 	mu     sync.RWMutex
+	// joinMu serializes pubsub.Join, which allows one Join per topic. It is
+	// separate from mu because Join waits for the pubsub event loop and only
+	// gives up when the client context is cancelled, and Close takes mu before
+	// it cancels that context. Close must never take joinMu; lock order is
+	// joinMu then mu.
+	joinMu sync.Mutex
 	// readers tracks every Subscribe goroutine. Each one owns its message
 	// channel and closes it on exit; Close cancels the context, then waits
 	// here before tearing down the host, so no reader can ever send on a
@@ -764,21 +770,10 @@ func (c *client) Subscribe(topic string) <-chan Message {
 		defer close(msgChan)
 
 		// Join or get existing topic
-		c.mu.Lock()
-		t, ok := c.topics[topic]
-		c.mu.Unlock()
-
-		if !ok {
-			var err error
-			t, err = c.pubsub.Join(topic)
-			if err != nil {
-				c.logger.Errorf("Failed to join topic %s: %v", topic, err)
-				return
-			}
-
-			c.mu.Lock()
-			c.topics[topic] = t
-			c.mu.Unlock()
+		t, err := c.joinedTopic(topic)
+		if err != nil {
+			c.logger.Errorf("Failed to join topic %s: %v", topic, err)
+			return
 		}
 
 		// Subscribe to topic
@@ -807,20 +802,9 @@ func (c *client) Subscribe(topic string) <-chan Message {
 
 // Publish publishes a message to the specified topic.
 func (c *client) Publish(ctx context.Context, topic string, data []byte) error {
-	c.mu.RLock()
-	t, ok := c.topics[topic]
-	c.mu.RUnlock()
-
-	if !ok {
-		var err error
-		t, err = c.pubsub.Join(topic)
-		if err != nil {
-			return fmt.Errorf("failed to join topic: %w", err)
-		}
-
-		c.mu.Lock()
-		c.topics[topic] = t
-		c.mu.Unlock()
+	t, err := c.joinedTopic(topic)
+	if err != nil {
+		return fmt.Errorf("failed to join topic: %w", err)
 	}
 
 	// Send the name as receivers keep it: sanitizing bounds its encoded size,
@@ -1398,6 +1382,58 @@ func (c *client) recordAuthor(author peer.ID) {
 	if c.peerTracker.recordMessageFrom(author) && c.host.Network().Connectedness(author) == network.Connected {
 		c.requestPeerCacheSave()
 	}
+}
+
+// joinedTopic returns the joined topic, joining it first if needed. pubsub
+// allows one Join per topic, so concurrent callers share one Join. It returns
+// ErrClientClosed instead of joining once Close has begun, and nothing enters
+// c.topics after c.closed is set.
+func (c *client) joinedTopic(name string) (*pubsub.Topic, error) {
+	c.mu.RLock()
+	t, ok := c.topics[name]
+	c.mu.RUnlock()
+
+	if ok {
+		return t, nil
+	}
+
+	c.joinMu.Lock()
+	defer c.joinMu.Unlock()
+
+	// Another caller may have joined while this one waited for joinMu.
+	c.mu.RLock()
+	t, ok = c.topics[name]
+	closed := c.closed
+	c.mu.RUnlock()
+
+	if ok {
+		return t, nil
+	}
+
+	if closed {
+		return nil, ErrClientClosed
+	}
+
+	// Only joinMu is held across Join, so Close is never blocked behind it.
+	t, err := c.pubsub.Join(name)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		// Close may have already closed the topics in c.topics; this one
+		// never entered the map, so close it here.
+		_ = t.Close()
+
+		return nil, ErrClientClosed
+	}
+
+	c.topics[name] = t
+	c.mu.Unlock()
+
+	return t, nil
 }
 
 func (c *client) receiveMessages(sub *pubsub.Subscription, topic *pubsub.Topic, msgChan chan Message) {
