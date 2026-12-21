@@ -376,10 +376,9 @@ func TestTopicJoinRace(t *testing.T) {
 	}
 }
 
-// TestTopicJoinCloseDuringPublish covers a Join that succeeds after Close: the
-// stand-in outlives the client, so the parked Join is not cancelled. The Publish
-// must fail with ErrClientClosed and leave no topic behind. On the client's own
-// pubsub, Close can cancel the Join instead, and Publish then returns that error.
+// TestTopicJoinCloseDuringPublish covers a Join that succeeds after Close, since
+// the stand-in outlives the client: Publish returns ErrClientClosed and leaves no
+// topic. If Close cancels the Join instead, Publish returns the cancellation.
 func TestTopicJoinCloseDuringPublish(t *testing.T) {
 	h := newJoinHarness(t, "join-close-publish")
 
@@ -470,10 +469,9 @@ func TestPublishNewTopicAfterClose(t *testing.T) {
 	require.ErrorIs(t, cl.Publish(context.Background(), "late-topic", []byte("late")), ErrClientClosed)
 }
 
-// TestTopicJoinStress has Subscribe and Publish calls on several new topics
-// start together. It is not forced into an ordering: it is there for the race
-// detector, and checks that every Publish returns nil and no channel closes
-// before the client does.
+// TestTopicJoinStress starts Subscribe and Publish calls on several new topics
+// together, in no forced order, for the race detector. Every Publish must succeed
+// and every channel must stay open until the client closes.
 func TestTopicJoinStress(t *testing.T) {
 	const (
 		topics     = 4
