@@ -365,7 +365,8 @@ func (b *providerRecordBatch) Commit(context.Context) error {
 // noProviderCache is a records.Cache that keeps nothing. The provider manager's
 // own cache holds whole provider sets, which grow as records arrive without
 // regard to the store's limits and go on serving records the store has
-// evicted. The store is indexed by key, so reading it on every lookup is cheap.
+// evicted. A lookup reads only its own key's records from the store, so its cost
+// grows with the number of providers of that key.
 type noProviderCache struct{}
 
 func (noProviderCache) Add(_, _ any) bool              { return false }
@@ -377,5 +378,7 @@ func (noProviderCache) RemoveOldest() (any, any, bool) { return nil, nil, false 
 func (noProviderCache) GetOldest() (any, any, bool)    { return nil, nil, false }
 func (noProviderCache) Keys() []any                    { return nil }
 func (noProviderCache) Len() int                       { return 0 }
-func (noProviderCache) Purge()                         {}
-func (noProviderCache) Resize(int) int                 { return 0 }
+func (noProviderCache) Purge() {
+	// Nothing is kept, so there is nothing to drop.
+}
+func (noProviderCache) Resize(int) int { return 0 }

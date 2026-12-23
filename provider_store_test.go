@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -100,6 +101,15 @@ func TestProviderRecordStoreLimits(t *testing.T) {
 			writes:     []write{{"k1", "p"}, {"k2", "p"}, {"k1", "p"}, {"k3", "p"}},
 			want:       []string{"/providers/k1/p", "/providers/k3/p"},
 		},
+		{
+			// The per-peer limit goes first, or the other peer's record would go
+			// for a store that is only over its total for that moment.
+			name:       "with both limits full the peer's own record goes",
+			maxRecords: 2,
+			maxPerPeer: 1,
+			writes:     []write{{"k0", "other"}, {"k1", "p"}, {"k2", "p"}},
+			want:       []string{"/providers/k0/other", "/providers/k2/p"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -161,6 +171,18 @@ func TestProviderRecordStoreBatchEvictsByWriteTime(t *testing.T) {
 	}
 }
 
+func TestProviderRecordStoreBatchEvictsUndecodableValueFirst(t *testing.T) {
+	s := newProviderRecordStore(1, 1)
+	batch, err := s.Batch(t.Context())
+	require.NoError(t, err)
+
+	require.NoError(t, batch.Put(t.Context(), recordKey("k", "valid"), timeValue(time.Now())))
+	require.NoError(t, batch.Put(t.Context(), recordKey("k", "undecodable"), []byte{0x80}))
+	require.NoError(t, batch.Commit(t.Context()))
+
+	assert.Equal(t, []string{"/providers/k/valid"}, heldKeys(t, s, "/providers/"))
+}
+
 func TestProviderRecordStoreBatchDelete(t *testing.T) {
 	s := newProviderRecordStore(0, 0)
 	putRecord(t, s, "k", "a")
@@ -203,6 +225,10 @@ func TestProviderRecordStoreQuery(t *testing.T) {
 			assert.ElementsMatch(t, tt.want, heldKeys(t, s, tt.prefix))
 		})
 	}
+
+	t.Run("a key's query copies only its records", func(t *testing.T) {
+		assert.Len(t, s.snapshot(dsq.Query{Prefix: "/providers/bar"}), 1)
+	})
 
 	t.Run("values and sizes", func(t *testing.T) {
 		for _, keysOnly := range []bool{false, true} {
@@ -293,8 +319,41 @@ func TestProviderRecordStoreReads(t *testing.T) {
 
 	_, err = s.Get(t.Context(), missing)
 	require.ErrorIs(t, err, ds.ErrNotFound)
-	_, err = s.GetSize(t.Context(), ds.NewKey("/other"))
-	require.ErrorIs(t, err, ds.ErrNotFound)
+	for _, key := range []ds.Key{missing, ds.NewKey("/other")} {
+		size, err = s.GetSize(t.Context(), key)
+		require.ErrorIs(t, err, ds.ErrNotFound)
+		assert.Equal(t, -1, size)
+	}
+
+	// A refresh replaces the value, and the store keeps its own copy of what
+	// either kind of write is given.
+	batch, err := s.Batch(t.Context())
+	require.NoError(t, err)
+
+	writes := []struct {
+		name  string
+		write func([]byte) error
+	}{
+		{name: "Put", write: func(v []byte) error { return s.Put(t.Context(), held, v) }},
+		{name: "batch Put", write: func(v []byte) error {
+			if err := batch.Put(t.Context(), held, v); err != nil {
+				return err
+			}
+
+			return batch.Commit(t.Context())
+		}},
+	}
+
+	for i, w := range writes {
+		written := timeValue(time.Unix(int64(i+1), 0))
+		want := bytes.Clone(written)
+		require.NoError(t, w.write(written), w.name)
+		clear(written)
+
+		got, err := s.Get(t.Context(), held)
+		require.NoError(t, err, w.name)
+		assert.Equal(t, want, got, w.name)
+	}
 
 	require.NoError(t, s.Sync(t.Context(), ds.NewKey("/")))
 	require.NoError(t, s.Close())
@@ -309,6 +368,16 @@ func TestProviderRecordStoreRejectsOtherKeys(t *testing.T) {
 		require.ErrorIs(t, s.Put(t.Context(), ds.NewKey(key), timeValue(time.Now())), errNotProviderRecordKey, key)
 		require.ErrorIs(t, batch.Put(t.Context(), ds.NewKey(key), timeValue(time.Now())), errNotProviderRecordKey, key)
 	}
+
+	// An empty DHT key. NewKey would clean it away.
+	noDHTKey := ds.RawKey("/providers//p")
+	require.ErrorIs(t, s.Put(t.Context(), noDHTKey, timeValue(time.Now())), errNotProviderRecordKey)
+	require.ErrorIs(t, batch.Put(t.Context(), noDHTKey, timeValue(time.Now())), errNotProviderRecordKey)
+
+	// No ds.Key can hold an empty provider, as both constructors refuse or strip
+	// a trailing slash, so only the parser can be asked.
+	_, _, ok := splitProviderKey("/providers/k/")
+	require.False(t, ok, "an empty provider")
 
 	require.NoError(t, batch.Commit(t.Context()))
 	requireIndexesEmpty(t, s)

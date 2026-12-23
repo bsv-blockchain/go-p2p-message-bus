@@ -203,7 +203,8 @@ type Config struct {
 	//             High overhead but collects peer addresses from across that network.
 	//             Use this for: bootstrap/relay servers, public well-connected nodes.
 	//
-	// - "client": Queries DHT but doesn't advertise or store records.
+	// - "client": Advertises its topics and queries the DHT, but doesn't serve DHT
+	//             requests or store records for other peers.
 	//             Still connects to DHT peers to route its queries: how many depends on
 	//             the size of the DHT (100+ on "/ipfs").
 	//             Reduced overhead but NOT lightweight - still participates in DHT routing.

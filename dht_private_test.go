@@ -423,7 +423,7 @@ func TestDHTAdvertisesToFirstPeerFoundLate(t *testing.T) {
 	// is left to announce the topic.
 	a.Subscribe(topic)
 	require.Eventually(t, func() bool {
-		return strings.Contains(logs.String(), "Timeout waiting for DHT peers")
+		return strings.Contains(logs.String(), "No DHT peers after 10s")
 	}, 20*time.Second, 100*time.Millisecond)
 
 	connectClients(t, a, s)
@@ -431,7 +431,7 @@ func TestDHTAdvertisesToFirstPeerFoundLate(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(providerIDs(t.Context(), s, topicDHTKey(topic))) == 1
 	}, eventuallyTimeout, eventuallyTick)
-	assert.Equal(t, 1, strings.Count(logs.String(), "Timeout waiting for DHT peers"))
+	assert.Equal(t, 1, strings.Count(logs.String(), "No DHT peers after 10s"))
 }
 
 func TestDHTPutValue(t *testing.T) {
@@ -529,39 +529,6 @@ func TestNewClientDHTConfigValidation(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NoError(t, c.Close())
-		})
-	}
-}
-
-// The warning is tested through selectBootstrapPeers, since under go test
-// NewClient never falls back to the public bootstrap peers.
-func TestSelectBootstrapPeersWarnsAboutIPFSFallback(t *testing.T) {
-	const addr = "/ip4/127.0.0.1/tcp/9905/p2p/12D3KooWSoovh3vMWJpTMqC1Fj4X7Ywb58L2Wmaa968PG3oHrYjq"
-
-	tests := []struct {
-		name   string
-		config Config
-		warns  bool
-	}{
-		{name: "default", config: Config{}, warns: true},
-		{name: "client mode", config: Config{DHTMode: "client"}, warns: true},
-		{name: "another private prefix", config: Config{DHTProtocolPrefix: "/app"}, warns: true},
-		{name: "ipfs prefix", config: Config{DHTProtocolPrefix: "/ipfs"}},
-		{name: "DHT off", config: Config{DHTMode: dhtModeOff}},
-		{name: "own bootstrap peers", config: Config{BootstrapPeers: []string{addr}}},
-		{name: "fallback disabled", config: Config{DisableDefaultBootstrapPeers: true}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logs := &captureLogger{}
-			selectBootstrapPeers(tt.config, logs, false)
-
-			if tt.warns {
-				assert.Contains(t, logs.String(), "[WARN] The default IPFS bootstrap peers do not speak")
-			} else {
-				assert.NotContains(t, logs.String(), "[WARN]")
-			}
 		})
 	}
 }

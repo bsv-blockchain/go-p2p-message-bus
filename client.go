@@ -642,7 +642,7 @@ func setupDHT(ctx context.Context, h host.Host, config Config, bootstrapPeers []
 	mode := dht.ModeServer
 	if config.DHTMode == "client" {
 		mode = dht.ModeClient
-		log.Infof("DHT mode: client (query-only, no provider storage)")
+		log.Infof("DHT mode: client (advertises and queries, stores no records for other peers)")
 	} else {
 		log.Infof("DHT mode: server (will advertise and store provider records)")
 	}
@@ -1080,9 +1080,9 @@ func (c *client) waitForDHTAndAdvertise(ctx context.Context, routingDiscovery *d
 			return
 		case <-slow:
 			if c.config.EnableMDNS {
-				c.logger.Infof("Timeout waiting for DHT peers - will rely on mDNS and peer cache")
+				c.logger.Infof("No DHT peers after 10s, still waiting - relying on mDNS and peer cache meanwhile")
 			} else {
-				c.logger.Infof("Timeout waiting for DHT peers - will rely on peer cache")
+				c.logger.Infof("No DHT peers after 10s, still waiting - relying on peer cache meanwhile")
 			}
 		case <-ticker.C:
 			if c.dht != nil && len(c.dht.RoutingTable().ListPeers()) > 0 {

@@ -98,7 +98,7 @@ func TestDHTModeSelection(t *testing.T) {
 			name:             "client mode",
 			dhtMode:          "client",
 			expectedLogMsg:   logMsgDHTModeClient,
-			additionalMsgOpt: "query-only, no provider storage",
+			additionalMsgOpt: "advertises and queries, stores no records for other peers",
 		},
 	}
 
