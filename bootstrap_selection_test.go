@@ -9,7 +9,7 @@ import (
 // TestSelectBootstrapPeers covers bootstrap selection outside test mode, which
 // getBootstrapAndRelayPeers short-circuits under testing.Testing(). The
 // DisableDefaultBootstrapPeers case matters most: without it an empty
-// BootstrapPeers list silently joins the public IPFS network.
+// BootstrapPeers list silently dials and relays through the public IPFS network.
 func TestSelectBootstrapPeers(t *testing.T) {
 	log := &DefaultLogger{}
 

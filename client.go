@@ -4,6 +4,7 @@
 package p2p
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
@@ -114,6 +116,12 @@ var (
 	ErrNameRequired = errors.New("config.Name is required")
 	// ErrPrivateKeyRequired is returned when Config.PrivateKey is not provided.
 	ErrPrivateKeyRequired = errors.New("config.PrivateKey is required")
+	// ErrInvalidDHTProtocolPrefix is returned when Config.DHTProtocolPrefix is
+	// not a usable protocol prefix.
+	ErrInvalidDHTProtocolPrefix = errors.New("invalid config.DHTProtocolPrefix")
+	// ErrInvalidDHTProviderLimit is returned when a provider record limit is
+	// negative.
+	ErrInvalidDHTProviderLimit = errors.New("invalid DHT provider record limit")
 
 	errPeerIDRequestTooLarge       = errors.New("peer address request exceeds size limit")
 	errPeerIDRequestInvalid        = errors.New("peer address request is not a valid peer ID")
@@ -216,6 +224,11 @@ func NewClient(config Config) (Client, error) {
 		return nil, err
 	}
 
+	if err := validateDHTConfig(config); err != nil {
+		cancel()
+		return nil, err
+	}
+
 	// Parsed exactly once here and reused for every consumer - dialing below and
 	// the GossipSub direct-peer set. Parsing StaticPeers again would resolve
 	// dnsaddr entries via an uncancellable DNS lookup a second time, and could
@@ -241,6 +254,10 @@ func NewClient(config Config) (Client, error) {
 	h, err := createHost(ctx, hostOpts, config, relayPeers, clientLogger, cancel)
 	if err != nil {
 		return nil, err
+	}
+
+	if config.providerStore == nil {
+		config.providerStore = newProviderRecordStore(config.DHTMaxProviderRecords, config.DHTMaxProviderRecordsPerPeer)
 	}
 
 	// Set up DHT (unless mode is "off")
@@ -397,6 +414,9 @@ func selectBootstrapPeers(config Config, clientLogger logger, testMode bool) []p
 		// No custom peers - use default IPFS bootstrap peers
 		bootstrapPeers := dht.GetDefaultBootstrapPeerAddrInfos()
 		clientLogger.Infof("Using %d default IPFS bootstrap peers", len(bootstrapPeers))
+		if prefix := dhtProtocolPrefix(config); dhtEnabled(config) && prefix != dht.DefaultPrefix {
+			clientLogger.Warnf("The default IPFS bootstrap peers do not speak the %s DHT, so DHT discovery will find nobody through them; set BootstrapPeers to servers on that DHT", prefix)
+		}
 		return bootstrapPeers
 	}
 }
@@ -576,10 +596,39 @@ func createHost(_ context.Context, hostOpts []libp2p.Option, config Config, rela
 	return h, nil
 }
 
+// validateDHTConfig rejects DHT settings NewClient cannot use, whatever the
+// DHT mode is.
+func validateDHTConfig(config Config) error {
+	if p := config.DHTProtocolPrefix; p != "" &&
+		(!strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || strings.Contains(p, "//") || strings.ContainsFunc(p, unicode.IsSpace)) {
+		return fmt.Errorf("%w: %q", ErrInvalidDHTProtocolPrefix, p)
+	}
+
+	if n := config.DHTMaxProviderRecords; n < 0 {
+		return fmt.Errorf("%w: DHTMaxProviderRecords is %d", ErrInvalidDHTProviderLimit, n)
+	}
+
+	if n := config.DHTMaxProviderRecordsPerPeer; n < 0 {
+		return fmt.Errorf("%w: DHTMaxProviderRecordsPerPeer is %d", ErrInvalidDHTProviderLimit, n)
+	}
+
+	return nil
+}
+
+// dhtEnabled reports whether DHTMode asks for a DHT at all.
+func dhtEnabled(config Config) bool {
+	return config.DHTMode != "off"
+}
+
+// dhtProtocolPrefix returns the configured DHT protocol prefix or the default.
+func dhtProtocolPrefix(config Config) protocol.ID {
+	return protocol.ID(cmp.Or(config.DHTProtocolPrefix, DefaultDHTProtocolPrefix))
+}
+
 // initDHT sets up the DHT unless DHTMode is "off", in which case it returns
 // a nil DHT and no error.
 func initDHT(ctx context.Context, h host.Host, config Config, bootstrapPeers []peer.AddrInfo, log logger, cancel context.CancelFunc) (*dht.IpfsDHT, error) {
-	if config.DHTMode == "off" {
+	if !dhtEnabled(config) {
 		log.Infof("DHT mode: off (topic-only network, no DHT peer discovery)")
 		//nolint:nilnil // nil DHT with nil error is the valid "DHT disabled" result, mirroring the pre-extraction NewClient behaviour.
 		return nil, nil
@@ -598,20 +647,37 @@ func setupDHT(ctx context.Context, h host.Host, config Config, bootstrapPeers []
 		log.Infof("DHT mode: server (will advertise and store provider records)")
 	}
 
+	prefix := dhtProtocolPrefix(config)
+	log.Infof("DHT protocol: %s/kad/1.0.0", prefix)
+
 	// Build DHT options
 	dhtOpts := []dht.Option{
 		dht.Mode(mode),
 		dht.BootstrapPeers(bootstrapPeers...),
+		dht.ProtocolPrefix(prefix),
+		// Limits how many provider records are held; kad-dht's default is a map
+		// without limits.
+		dht.ProviderDatastore(config.providerStore),
 	}
 
-	// If server mode and custom cleanup interval specified, configure the
-	// built-in provider manager's cleanup interval. Custom ProviderStore
-	// implementations can no longer be injected; the DHT always runs the
-	// built-in provider manager, configured via ProviderManagerOpts.
+	// This library never uses DHT value records, and kad-dht keeps them in
+	// another map without limits that any peer can write to. It does not allow
+	// them to be turned off on "/ipfs".
+	if prefix != dht.DefaultPrefix {
+		dhtOpts = append(dhtOpts, dht.DisableValues())
+	}
+
+	// Custom ProviderStore implementations cannot be injected; the DHT always
+	// runs the built-in provider manager, configured via ProviderManagerOpts.
+	// That option replaces the whole list, so every manager option goes into one
+	// call.
+	managerOpts := []records.Option{records.Cache(noProviderCache{})}
 	if mode == dht.ModeServer && config.DHTCleanupInterval > 0 {
 		log.Infof("Configuring DHT cleanup interval: %v", config.DHTCleanupInterval)
-		dhtOpts = append(dhtOpts, dht.ProviderManagerOpts(records.CleanupInterval(config.DHTCleanupInterval)))
+		managerOpts = append(managerOpts, records.CleanupInterval(config.DHTCleanupInterval))
 	}
+
+	dhtOpts = append(dhtOpts, dht.ProviderManagerOpts(managerOpts...))
 
 	kadDHT, err := dht.New(h, dhtOpts...)
 	if err != nil {
@@ -998,22 +1064,26 @@ func (c *client) Connect(ctx context.Context, peerMultiaddr string) error {
 
 // Internal methods
 
+// waitForDHTAndAdvertise advertises the subscribed topics once the DHT has a
+// peer. On a DHT of one's own the first peer can arrive long after startup, so
+// it waits for as long as the client runs, and logs once if that takes more
+// than 10s.
 func (c *client) waitForDHTAndAdvertise(ctx context.Context, routingDiscovery *drouting.RoutingDiscovery) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	timeout := time.After(10 * time.Second)
+	// time.After delivers once, so the line below is logged once.
+	slow := time.After(10 * time.Second)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timeout:
+		case <-slow:
 			if c.config.EnableMDNS {
 				c.logger.Infof("Timeout waiting for DHT peers - will rely on mDNS and peer cache")
 			} else {
 				c.logger.Infof("Timeout waiting for DHT peers - will rely on peer cache")
 			}
-			return
 		case <-ticker.C:
 			if c.dht != nil && len(c.dht.RoutingTable().ListPeers()) > 0 {
 				c.advertiseTopics(ctx, routingDiscovery)
