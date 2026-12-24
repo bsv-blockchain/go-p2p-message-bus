@@ -63,6 +63,11 @@ const (
 	// unbuffered provider channel.
 	defaultPeerDiscoveryTimeout = 10 * time.Second
 
+	// defaultDHTReadvertiseInterval is the time between two announcements of the
+	// joined topics on the DHT. It is the longest interval go-libp2p's
+	// RoutingDiscovery asks for, well inside the 48h a record lasts.
+	defaultDHTReadvertiseInterval = 3 * time.Hour
+
 	// maxPeerIDRequestBytes bounds the encoded peer ID a requester may send.
 	// Encoded peer IDs are well under 128 bytes.
 	maxPeerIDRequestBytes = 128
@@ -1067,7 +1072,8 @@ func (c *client) Connect(ctx context.Context, peerMultiaddr string) error {
 // waitForDHTAndAdvertise advertises the subscribed topics once the DHT has a
 // peer. On a DHT of one's own the first peer can arrive long after startup, so
 // it waits for as long as the client runs, and logs once if that takes more
-// than 10s.
+// than 10s. From then on it advertises them again at every readvertise interval:
+// a record is lost when a DHT server evicts it, restarts or finds it expired.
 func (c *client) waitForDHTAndAdvertise(ctx context.Context, routingDiscovery *drouting.RoutingDiscovery) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -1087,8 +1093,25 @@ func (c *client) waitForDHTAndAdvertise(ctx context.Context, routingDiscovery *d
 		case <-ticker.C:
 			if c.dht != nil && len(c.dht.RoutingTable().ListPeers()) > 0 {
 				c.advertiseTopics(ctx, routingDiscovery)
+				c.readvertiseTopics(ctx, routingDiscovery)
 				return
 			}
+		}
+	}
+}
+
+// readvertiseTopics advertises the joined topics at every readvertise interval
+// until ctx is done.
+func (c *client) readvertiseTopics(ctx context.Context, routingDiscovery *drouting.RoutingDiscovery) {
+	ticker := time.NewTicker(cmp.Or(c.config.dhtReadvertiseInterval, defaultDHTReadvertiseInterval))
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.advertiseTopics(ctx, routingDiscovery)
 		}
 	}
 }

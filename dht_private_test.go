@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	drouting "github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
@@ -432,6 +434,52 @@ func TestDHTAdvertisesToFirstPeerFoundLate(t *testing.T) {
 		return len(providerIDs(t.Context(), s, topicDHTKey(topic))) == 1
 	}, eventuallyTimeout, eventuallyTick)
 	assert.Equal(t, 1, strings.Count(logs.String(), "No DHT peers after 10s"))
+}
+
+// countingContentRouting counts the announcements made through it.
+type countingContentRouting struct{ provides atomic.Int32 }
+
+func (r *countingContentRouting) Provide(context.Context, cid.Cid, bool) error {
+	r.provides.Add(1)
+	return nil
+}
+
+func (r *countingContentRouting) FindProvidersAsync(context.Context, cid.Cid, int) <-chan peer.AddrInfo {
+	ch := make(chan peer.AddrInfo)
+	close(ch)
+
+	return ch
+}
+
+// A DHT server can lose a record, so one announcement of a topic is not enough.
+func TestDHTAdvertisesTopicsAgain(t *testing.T) {
+	const topic = "dht-again-topic"
+
+	s := newDHTTestClient(t, nil) // server mode by default
+	a := newDHTTestClient(t, func(cfg *Config) { cfg.dhtReadvertiseInterval = 50 * time.Millisecond })
+	connectClients(t, a, s)
+	waitForDHTPeer(t, a)
+
+	_, err := a.joinedTopic(topic)
+	require.NoError(t, err)
+
+	routing := &countingContentRouting{}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		a.waitForDHTAndAdvertise(ctx, drouting.NewRoutingDiscovery(routing))
+	}()
+
+	assert.Eventually(t, func() bool { return routing.provides.Load() >= 3 }, eventuallyTimeout, eventuallyTick)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(eventuallyTimeout):
+		require.Fail(t, "still advertising after its context ended")
+	}
 }
 
 func TestDHTPutValue(t *testing.T) {

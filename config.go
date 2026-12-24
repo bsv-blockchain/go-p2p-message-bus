@@ -269,6 +269,11 @@ type Config struct {
 	// shorten it.
 	peerCacheSaveInterval time.Duration
 
+	// dhtReadvertiseInterval overrides the time between two announcements of the
+	// joined topics on the DHT. Zero means defaultDHTReadvertiseInterval. Tests
+	// shorten it.
+	dhtReadvertiseInterval time.Duration
+
 	// providerStore is the datastore the DHT keeps provider records in. Nil
 	// means NewClient builds one from the limits above. Tests set it to fill a
 	// store or to read it.
