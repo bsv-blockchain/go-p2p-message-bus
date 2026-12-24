@@ -310,6 +310,28 @@ client, err := p2p.NewClient(p2p.Config{
 - The effective system limits are logged once at startup: `Resource manager system limits: conns=... inbound=... outbound=... streams=... fd=... memory=...`
 - The `libp2p_rcmgr_*` Prometheus metrics keep working and report the effective limits
 
+**The DHT:**
+
+In `DHTMode` "server" (the default) and "client" the client joins a DHT of this library's own, `/p2p-msg-bus/kad/1.0.0`, and uses it to find the other peers on each topic. It does not join the public IPFS DHT.
+
+```go
+client, err := p2p.NewClient(p2p.Config{
+    Name:       "node1",
+    PrivateKey: privKey,
+    BootstrapPeers: []string{"/dns4/server1.example.com/tcp/9905/p2p/12D3KooW..."},
+    DHTMaxProviderRecords:        100_000, // the default
+    DHTMaxProviderRecordsPerPeer: 64,      // the default
+})
+```
+
+- **Prefix:** `DHTProtocolPrefix` names the DHT; the protocol is `<prefix>/kad/1.0.0`. Empty means `DefaultDHTProtocolPrefix` (`/p2p-msg-bus`), which serves every BSV network because topic names carry the network. `/ipfs` explicitly joins the public IPFS DHT, where any IPFS node can store records on a server-mode node. A prefix must start with `/`, must not end with one, and must have no empty segment or whitespace
+- **Bootstrap peers:** with `BootstrapPeers` empty the client still dials the public IPFS bootstrap peers and uses them as relays, but they do not speak this DHT, so DHT discovery finds nobody through them. `NewClient` logs a warning. List servers on your own DHT in `BootstrapPeers`
+- **Limits:** a server holds provider records ("peer P has topic key K") for other peers, for up to 48h. `DHTMaxProviderRecords` caps how many it holds, and `DHTMaxProviderRecordsPerPeer` how many name one provider. Over a limit the record written longest ago is evicted (the provider's own oldest for the per-peer limit); a refresh of a record already held is not a new record. Up to 256 more records may wait in kad-dht's write buffer, outside both limits. A node's own records, one per topic it advertises, count towards its per-peer limit. Zero means the default and negative values are rejected
+- **Many topics on one node:** a node announces each topic it joins, and all of them again every 3 hours. If it joins more topics than `DHTMaxProviderRecordsPerPeer`, the DHT servers evict its oldest records without telling it, and it cannot be found through the DHT for those topics. Raise the limit on the DHT servers; raising it on that node alone is not enough
+- **Value records:** `PUT_VALUE` and `GET_VALUE` are turned off, as this library does not use them. They stay on with `/ipfs`, where kad-dht requires them
+
+**Compatibility:** earlier releases joined the public IPFS DHT (`/ipfs/kad/1.0.0`). A node on this release and a node on an earlier one, or any two nodes with different prefixes, cannot find each other through the DHT. Messages still pass between them through a peer that both are connected to and that subscribes to the topic. A node in `DHTMode` "off" can also get a direct connection to the other through the peer-address exchange with that peer; nodes with the DHT on do not use that exchange.
+
 **Restricting Which Peers You Accept Messages From:**
 
 The `AllowedPublisherIDs` field restricts inbound pubsub messages to a known set of publishers. It gates message authorship only — not connections, not streams, not the peer-address exchange. It is empty by default, which accepts messages from everyone:
@@ -670,7 +692,7 @@ This command ensures all dependencies are brought up to date in a single step, i
 **Peer Discovery**
 
 The library uses multiple discovery mechanisms:
-- **DHT**: Connects to IPFS bootstrap peers and advertises topics on the distributed hash table
+- **DHT**: Advertises topics on this library's own distributed hash table, reached through your bootstrap peers (see "The DHT" under API Reference)
 - **mDNS**: Discovers peers on the local network
 - **Peer Cache**: Persists peer information to disk for faster reconnection across restarts
 
@@ -713,19 +735,19 @@ magex test:race
 
 See [cmd/example/main.go](cmd/example/main.go) for a complete working example.
 
-To run the example:
+To run the example, start a node on a machine with a public address:
 
 ```bash
-go run ./cmd/example -name "node1"
+go run ./cmd/example -name "node1" -port 4001
 ```
 
-In another terminal:
+Then start another, giving it the first one's address and peer ID. The first node's startup log shows both:
 
 ```bash
-go run ./cmd/example -name "node2"
+go run ./cmd/example -name "node2" -bootstrap "/ip4/<node1 address>/tcp/4001/p2p/<node1 peer ID>"
 ```
 
-The two nodes will discover each other and exchange messages.
+The two nodes connect and exchange messages. The example refuses private and loopback addresses, so the address has to be a public one.
 
 </details>
 

@@ -33,6 +33,22 @@ func (d *DefaultLogger) Warnf(format string, v ...any) { log.Printf("[WARN] "+fo
 // Errorf logs an error message with formatting.
 func (d *DefaultLogger) Errorf(format string, v ...any) { log.Printf("[ERROR] "+format, v...) }
 
+// DefaultDHTProtocolPrefix names the DHT a client joins when
+// Config.DHTProtocolPrefix is empty: its protocol is
+// /p2p-msg-bus/kad/1.0.0. It is a wire commitment. Nodes with different
+// prefixes cannot find each other through the DHT, so changing it splits the
+// network. One prefix serves every BSV network, because topic names carry the
+// network.
+const DefaultDHTProtocolPrefix = "/p2p-msg-bus"
+
+const (
+	// defaultDHTMaxProviderRecords is Config.DHTMaxProviderRecords when zero.
+	defaultDHTMaxProviderRecords = 100_000
+	// defaultDHTMaxProviderRecordsPerPeer is
+	// Config.DHTMaxProviderRecordsPerPeer when zero.
+	defaultDHTMaxProviderRecordsPerPeer = 64
+)
+
 // Config contains the configuration options for creating a P2P client.
 type Config struct {
 	// Name is a required identifier for this peer. It will be included in messages
@@ -76,7 +92,10 @@ type Config struct {
 	// BootstrapPeers is an optional list of multiaddr strings for bootstrap servers.
 	// If provided, these peers will be used for DHT bootstrapping and relay/circuit functionality.
 	// If not provided, default IPFS bootstrap peers will be used for bootstrapping and relay,
-	// unless DisableDefaultBootstrapPeers is set.
+	// unless DisableDefaultBootstrapPeers is set. Those peers speak only the
+	// "/ipfs" DHT: with any other DHTProtocolPrefix, including the default, they
+	// are still dialed and used as relays, but DHT discovery finds nobody through
+	// them. List servers on your own DHT here.
 	//
 	// IMPORTANT: When DHTMode is "off", include ALL known bootstrap servers here for best results.
 	// Topic peer exchange can only establish direct connections to peers whose addresses are
@@ -90,8 +109,9 @@ type Config struct {
 
 	// DisableDefaultBootstrapPeers stops an empty BootstrapPeers list from falling
 	// back to the public IPFS bootstrap peers. Set it for private or local networks
-	// (e.g. regtest) that must not dial, relay through or join the DHT of the public
-	// IPFS network. Has no effect when BootstrapPeers is non-empty. Default: false.
+	// (e.g. regtest) that must not dial or relay through the public IPFS network,
+	// or, with DHTProtocolPrefix "/ipfs", join its DHT. Has no effect when
+	// BootstrapPeers is non-empty. Default: false.
 	DisableDefaultBootstrapPeers bool
 
 	// StaticPeers is an optional list of multiaddr strings for peers the client
@@ -178,12 +198,15 @@ type Config struct {
 	// Valid values: "server", "client", "off"
 	//
 	// - "server": Full DHT participation (advertises, stores provider records, routes queries).
-	//             Connects to the broader IPFS/libp2p DHT network.
-	//             High overhead but collects peer addresses from across the network.
+	//             Joins the DHT named by DHTProtocolPrefix, by default this library's
+	//             own, so the DHT peers it meets are nodes using the same prefix.
+	//             High overhead but collects peer addresses from across that network.
 	//             Use this for: bootstrap/relay servers, public well-connected nodes.
 	//
-	// - "client": Queries DHT but doesn't advertise or store records.
-	//             Still crawls DHT network for routing (connects to 100+ peers).
+	// - "client": Advertises its topics and queries the DHT, but doesn't serve DHT
+	//             requests or store records for other peers.
+	//             Still connects to DHT peers to route its queries: how many depends on
+	//             the size of the DHT (100+ on "/ipfs").
 	//             Reduced overhead but NOT lightweight - still participates in DHT routing.
 	//             Generally not recommended - use "server" or "off" instead.
 	//
@@ -195,8 +218,8 @@ type Config struct {
 	//             DHT-based hole punching is not available in this mode. Peers without
 	//             public addresses will communicate via relay circuits through bootstrap servers.
 	//             Ideal for: lightweight clients, isolated topic networks, avoiding DHT overhead.
-	//             RECOMMENDED for abuse-sensitive cloud hosting (Hetzner, OVH, etc.) to avoid
-	//             network scanning alerts from DHT peer discovery connecting to 100+ IPs.
+	//             RECOMMENDED for hosting that flags network scanning, which DHT peer
+	//             discovery can set off: on "/ipfs" it connects to 100+ IPs.
 	//
 	// ARCHITECTURE: Run bootstrap servers in "server" mode (collects addresses via DHT),
 	//               and clients in "off" mode (requests addresses from bootstrap servers).
@@ -204,6 +227,41 @@ type Config struct {
 	//
 	// If not provided or empty, defaults to "server" mode.
 	DHTMode string
+
+	// DHTProtocolPrefix names the DHT this node joins: its protocol is
+	// <prefix>/kad/1.0.0. Empty means DefaultDHTProtocolPrefix, a DHT of this
+	// library's own. "/ipfs" explicitly joins the public IPFS DHT, where any
+	// IPFS node can store records on a node in "server" mode. Applies in
+	// "server" and "client" modes. Nodes with different prefixes cannot find
+	// each other through the DHT.
+	//
+	// It must start with "/", must not end with one, and must have no empty
+	// segment or whitespace.
+	//
+	// With any prefix but "/ipfs", DHT value records (PUT_VALUE and GET_VALUE),
+	// which this library never uses, are turned off. kad-dht does not allow
+	// that on "/ipfs", so they stay on there.
+	DHTProtocolPrefix string
+
+	// DHTMaxProviderRecords limits the provider records ("peer P has key K")
+	// this node holds for the DHT. Zero means 100,000. Negative values are
+	// rejected.
+	//
+	// Over the limit the record written longest ago is evicted. A refresh of a
+	// record already held is not a new record: it makes that record the newest.
+	// Up to 256 more records may wait in kad-dht's write buffer, outside this
+	// limit and DHTMaxProviderRecordsPerPeer.
+	DHTMaxProviderRecords int
+
+	// DHTMaxProviderRecordsPerPeer limits how many of those records name one
+	// provider, so one peer cannot fill the store. Over it, that provider's own
+	// oldest record is evicted. This node's own records, one for each topic it
+	// advertises, count too. Zero means 64. Negative values are rejected.
+	//
+	// The limit is enforced by the DHT servers that hold the records, and nothing
+	// tells the provider of an eviction. If a node joins more topics than this,
+	// raise it on those servers; raising it on that node alone is not enough.
+	DHTMaxProviderRecordsPerPeer int
 
 	// peerAddressStreamTimeout overrides the per-stream deadline of the
 	// peer-address exchange. Zero means the default. Tests shorten it; it is
@@ -214,6 +272,16 @@ type Config struct {
 	// coalesced before one write. Zero means peerCacheSaveInterval. Tests
 	// shorten it.
 	peerCacheSaveInterval time.Duration
+
+	// dhtReadvertiseInterval overrides the time between two announcements of the
+	// joined topics on the DHT. Zero means defaultDHTReadvertiseInterval. Tests
+	// shorten it.
+	dhtReadvertiseInterval time.Duration
+
+	// providerStore is the datastore the DHT keeps provider records in. Nil
+	// means NewClient builds one from the limits above. Tests set it to fill a
+	// store or to read it.
+	providerStore *providerRecordStore
 
 	// DHTCleanupInterval is the interval at which the DHT's ProviderManager performs
 	// garbage collection of expired provider records. The cleanup involves querying all
