@@ -257,6 +257,10 @@ type Config struct {
 	// provider, so one peer cannot fill the store. Over it, that provider's own
 	// oldest record is evicted. This node's own records, one for each topic it
 	// advertises, count too. Zero means 64. Negative values are rejected.
+	//
+	// The limit is enforced by the DHT servers that hold the records, and nothing
+	// tells the provider of an eviction. If a node joins more topics than this,
+	// raise it on those servers; raising it on that node alone is not enough.
 	DHTMaxProviderRecordsPerPeer int
 
 	// peerAddressStreamTimeout overrides the per-stream deadline of the
