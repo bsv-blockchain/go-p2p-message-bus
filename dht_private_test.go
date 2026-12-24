@@ -504,8 +504,8 @@ func TestNewClientDHTConfigValidation(t *testing.T) {
 		{name: "negative total", config: Config{DHTMaxProviderRecords: -1}, wantErr: ErrInvalidDHTProviderLimit, wantMsg: "DHTMaxProviderRecords is -1"},
 		{
 			name:    "negative per peer",
-			config:  Config{DHTMode: dhtModeOff, DHTMaxProviderRecordsPerPeer: -2},
-			wantErr: ErrInvalidDHTProviderLimit, wantMsg: "DHTMaxProviderRecordsPerPeer is -2",
+			config:  Config{DHTMode: dhtModeOff, DHTMaxProviderRecordsPerPeer: -1},
+			wantErr: ErrInvalidDHTProviderLimit, wantMsg: "DHTMaxProviderRecordsPerPeer is -1",
 		},
 	}
 

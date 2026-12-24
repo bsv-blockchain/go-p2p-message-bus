@@ -176,7 +176,8 @@ func TestProviderRecordStoreBatchEvictsUndecodableValueFirst(t *testing.T) {
 	batch, err := s.Batch(t.Context())
 	require.NoError(t, err)
 
-	require.NoError(t, batch.Put(t.Context(), recordKey("k", "valid"), timeValue(time.Now())))
+	// Before 1970, so that reading the undecodable value as time zero is not enough.
+	require.NoError(t, batch.Put(t.Context(), recordKey("k", "valid"), timeValue(time.Unix(-1, 0))))
 	require.NoError(t, batch.Put(t.Context(), recordKey("k", "undecodable"), []byte{0x80}))
 	require.NoError(t, batch.Commit(t.Context()))
 
